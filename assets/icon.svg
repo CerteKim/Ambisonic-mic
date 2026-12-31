@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E222B"/>
+      <stop offset="100%" stop-color="#0C0E14"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded squircle base -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="4"/>
+
+  <!-- High-contrast Ambisonic tetrahedral mic silhouette -->
+  <g fill="#F3F5F9">
+    <!-- Mic handle stem & collar -->
+    <path d="M 204 374 L 308 374 L 308 456 C 308 468 299 476 288 476 L 224 476 C 213 476 204 468 204 456 Z"/>
+    <rect x="220" y="336" width="72" height="32" rx="8"/>
+    <rect x="244" y="294" width="24" height="46" rx="6"/>
+    <!-- Tetrahedral cage outline -->
+    <path d="M 164 218 L 256 106 L 348 218 L 256 308 Z" fill="none" stroke="#F3F5F9" stroke-width="26" stroke-linejoin="round"/>
+    <!-- 4 capsule outer discs -->
+    <circle cx="256" cy="126" r="46"/>
+    <circle cx="168" cy="214" r="50"/>
+    <circle cx="344" cy="214" r="50"/>
+    <circle cx="256" cy="282" r="42"/>
+  </g>
+
+  <!-- Negative-space inner rings -->
+  <g fill="#12151D">
+    <circle cx="256" cy="126" r="24"/>
+    <circle cx="168" cy="214" r="27"/>
+    <circle cx="344" cy="214" r="27"/>
+    <circle cx="256" cy="282" r="21"/>
+  </g>
+
+  <!-- Capsule center dots -->
+  <g fill="#F3F5F9">
+    <circle cx="256" cy="126" r="10"/>
+    <circle cx="168" cy="214" r="12"/>
+    <circle cx="344" cy="214" r="12"/>
+    <circle cx="256" cy="282" r="9"/>
+  </g>
+
+  <!-- Minimal spatial soundwave arcs -->
+  <path d="M 96 266 A 168 168 0 0 1 128 118" fill="none" stroke="#F3F5F9" stroke-opacity="0.5" stroke-width="12" stroke-linecap="round"/>
+  <path d="M 416 266 A 168 168 0 0 0 384 118" fill="none" stroke="#F3F5F9" stroke-opacity="0.5" stroke-width="12" stroke-linecap="round"/>
+</svg>

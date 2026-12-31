@@ -1,0 +1,28 @@
+[package]
+name = "ambisonic-mic"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Saramonic SR-VRMIC Ambisonic to 2ch virtual microphone with real-time 3D wgpu visualization"
+
+[dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+cpal = "0.15"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+glam = "0.29"
+rtrb = "0.3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = { version = "0.15", features = ["asio"] }
+tray-icon = "0.20"
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+] }

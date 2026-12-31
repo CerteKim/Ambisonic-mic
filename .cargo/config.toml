@@ -1,0 +1,5 @@
+[env]
+CPAL_ASIO_DIR = { value = "vendor/asiosdk/ASIOSDK", relative = true }
+LIBCLANG_PATH = "C:/Program Files/LLVM/bin"
+CXXFLAGS_x86_64_pc_windows_msvc = "/I D:/repo/Ambisonic/vendor/asiosdk/ASIOSDK"
+BINDGEN_EXTRA_CLANG_ARGS = "-ID:/repo/Ambisonic/vendor/asiosdk/ASIOSDK"
