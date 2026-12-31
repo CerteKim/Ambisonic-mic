@@ -1,5 +1,7 @@
 # Ambisonic Virtual Mic
 
+![](./docs/Ambisonic-mic.png)
+
 基于 **Rust + egui + wgpu** 的高性能原生 Ambisonic 虚拟麦克风与实时人声效果器软件。  
 专为 **Saramonic SR-VRMIC（4 通道正四面体 A-Format 麦克风）+ Zoom AMS-44（4 路声卡）** 打造，同时支持标准单声道 / 立体声麦克风直通输入，以及 **OBS 同款按应用音频采集（Process Loopback）与人声侧链闪避**。
 
