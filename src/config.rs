@@ -63,6 +63,8 @@ pub struct AppConfig {
     pub show_spectrum: bool,
     pub show_deck: bool,
     pub obs_black_mode: bool,
+    pub wf_edge_fade: bool,
+    pub wf_edge_fade_width: f32,
     pub osc_enabled: bool,
     pub osc_port: u16,
     pub deck_play_mode: DeckPlayMode,
@@ -92,6 +94,8 @@ impl Default for AppConfig {
             show_spectrum: true,
             show_deck: true,
             obs_black_mode: false,
+            wf_edge_fade: false,
+            wf_edge_fade_width: 0.18,
             osc_enabled: false,
             osc_port: crate::osc::DEFAULT_OSC_PORT,
             deck_play_mode: DeckPlayMode::default(),
@@ -196,6 +200,7 @@ impl AppConfig {
         out.push_str(&format!("monitor_gain_db={}\n", p.monitor_gain_db));
         out.push_str(&format!("app_capture_gain_db={}\n", p.app_capture_gain_db));
         out.push_str(&format!("app_pitch_semi={}\n", p.app_pitch_semi));
+        out.push_str(&format!("app_vocal_remove={}\n", p.app_vocal_remove));
         out.push_str(&format!("app_route_to_monitor={}\n", p.app_route_to_monitor));
         out.push_str(&format!("duck_enabled={}\n", p.duck_enabled));
         out.push_str(&format!("duck_mode={}\n", p.duck_mode as u8));
@@ -206,8 +211,11 @@ impl AppConfig {
         out.push_str(&format!("duck_freq_hz={}\n", p.duck_freq_hz));
         out.push_str(&format!("deck_gain_db={}\n", p.deck_gain_db));
         out.push_str(&format!("osc_enabled={}\n", self.osc_enabled));
+        out.push_str(&format!("wf_edge_fade={}\n", self.wf_edge_fade));
+        out.push_str(&format!("wf_edge_fade_width={}\n", self.wf_edge_fade_width));
         out.push_str(&format!("osc_port={}\n", self.osc_port));
         out.push_str(&format!("deck_pitch_semi={}\n", p.deck_pitch_semi));
+        out.push_str(&format!("deck_vocal_remove={}\n", p.deck_vocal_remove));
         out.push_str(&format!("deck_pitch_mode={}\n", p.deck_pitch_mode as u8));
         out.push_str(&format!(
             "deck_route_to_monitor={}\n",
@@ -499,6 +507,11 @@ impl AppConfig {
                         cfg.params.app_pitch_semi = v.clamp(-12.0, 12.0);
                     }
                 }
+                "app_vocal_remove" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.app_vocal_remove = v.clamp(0.0, 1.0);
+                    }
+                }
                 "app_route_to_monitor" => {
                     if let Ok(v) = val.parse::<bool>() {
                         cfg.params.app_route_to_monitor = v;
@@ -549,6 +562,18 @@ impl AppConfig {
                         cfg.osc_enabled = v;
                     }
                 }
+                "wf_edge_fade" => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.wf_edge_fade = v;
+                    }
+                }
+                "wf_edge_fade_width" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        if v.is_finite() {
+                            cfg.wf_edge_fade_width = v.clamp(0.05, 0.45);
+                        }
+                    }
+                }
                 "osc_port" => {
                     if let Ok(v) = val.parse::<u16>() {
                         if v >= 1024 {
@@ -559,6 +584,11 @@ impl AppConfig {
                 "deck_pitch_semi" => {
                     if let Ok(v) = val.parse::<f32>() {
                         cfg.params.deck_pitch_semi = v.clamp(-12.0, 12.0);
+                    }
+                }
+                "deck_vocal_remove" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.deck_vocal_remove = v.clamp(0.0, 1.0);
                     }
                 }
                 "deck_pitch_mode" => {

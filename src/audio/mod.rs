@@ -1233,10 +1233,12 @@ where
     let mut deck_out_resampler = StereoResampler::new(in_sr_hz, deck_out_sr_hz, false);
     let mut app_resampler = AppPullResampler::new(in_sr_hz);
     let mut app_pitch = crate::dsp::ducking::StereoPitchShifter::new(in_sr_hz as f32);
+    let mut app_vocal_remover = crate::dsp::vocal_remover::StereoVocalRemover::new(in_sr_hz as f32);
     let mut app_ducker = crate::dsp::ducking::AppSidechainDucker::new(in_sr_hz as f32);
     let init_flush = deck_flush_epoch.load(std::sync::atomic::Ordering::Acquire);
     let mut deck_resampler = DeckPullResampler::new(in_sr_hz, init_flush);
     let mut deck_pitch = crate::dsp::ducking::StereoPitchShifter::new(in_sr_hz as f32);
+    let mut deck_vocal_remover = crate::dsp::vocal_remover::StereoVocalRemover::new(in_sr_hz as f32);
     let mut deck_ducker = crate::dsp::ducking::AppSidechainDucker::new(in_sr_hz as f32);
     let ring_cap = producer.buffer().capacity();
     // Per-sample gain & routing smoothers (~10 ms) to eliminate zipper noise & toggle clicks
@@ -1341,15 +1343,17 @@ where
                     // 1. Microphone signal goes through full Ambisonic + 2ch FX chain
                     let mic_stereo = dsp.process_frame(a, &p);
 
-                    // 2. Captured App Audio (bypasses mic FX chain)
+                    // 2. Captured App Audio (bypasses mic FX chain; Pitch + Vocal Remover + Ducking)
                     let app_contrib = if p.app_capture_enabled {
                         let app_raw = app_resampler.next_sample(&mut app_consumer);
                         let app_shifted = app_pitch.process(
                             [app_raw[0] * app_gain_sm, app_raw[1] * app_gain_sm],
                             p.app_pitch_semi,
                         );
+                        let app_vremoved =
+                            app_vocal_remover.process(app_shifted, p.app_vocal_remove);
                         app_ducker.process(
-                            app_shifted,
+                            app_vremoved,
                             mic_stereo,
                             p.duck_enabled,
                             p.duck_mode,
@@ -1363,15 +1367,17 @@ where
                         [0.0, 0.0]
                     };
 
-                    // 3. Local Music Deck Audio (bypasses mic FX chain; supports MUL or Key-Lock + Ducking)
+                    // 3. Local Music Deck Audio (bypasses mic FX chain; MUL/Key-Lock + Vocal Remover + Ducking)
                     let deck_contrib = if deck_has_audio {
                         let deck_raw = deck_resampler.next_sample(&mut deck_consumer);
                         let deck_shifted = deck_pitch.process(
                             [deck_raw[0] * deck_gain_sm, deck_raw[1] * deck_gain_sm],
                             deck_keylock_semi,
                         );
+                        let deck_vremoved =
+                            deck_vocal_remover.process(deck_shifted, p.deck_vocal_remove);
                         deck_ducker.process(
-                            deck_shifted,
+                            deck_vremoved,
                             mic_stereo,
                             p.duck_enabled,
                             p.duck_mode,

@@ -4,6 +4,7 @@ pub mod denoise;
 pub mod ducking;
 pub mod fx;
 pub mod spectrum;
+pub mod vocal_remover;
 pub mod voice_changer;
 
 use std::f32::consts::{FRAC_1_SQRT_2, PI};

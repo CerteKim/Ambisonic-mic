@@ -17,7 +17,7 @@ use eframe::egui;
 use eframe::egui_wgpu;
 use eframe::wgpu;
 
-pub const WINDOW_TITLE: &str = "Ambisonic Virtual Mic — Saramonic SR-VRMIC";
+pub const WINDOW_TITLE: &str = "Ambisonic Virtual Mic";
 
 fn main() -> eframe::Result<()> {
     let wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {

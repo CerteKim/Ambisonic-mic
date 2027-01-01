@@ -211,8 +211,19 @@ pub fn list_subdirectories(dir: &Path) -> Vec<PathBuf> {
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
+        use std::os::windows::process::CommandExt;
+
+        // Normalize to backslashes and strip any `\\?\` verbatim prefix that `explorer.exe` rejects.
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let clean = raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw)
+            .replace('/', "\\");
+        // `explorer.exe` requires `/select,"<path>"` (NOT `"/select,<path>"`, which Rust's
+        // `.arg()` produces whenever the path contains spaces and causes Explorer to fall back to Documents).
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{clean}\""))
             .spawn();
     }
     #[cfg(target_os = "macos")]

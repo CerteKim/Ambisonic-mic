@@ -129,6 +129,7 @@ pub struct DspParams {
     pub app_capture_enabled: bool,
     pub app_capture_gain_db: f32,
     pub app_pitch_semi: f32,
+    pub app_vocal_remove: f32,
     pub app_route_to_monitor: bool,
     // Mic -> App Audio Sidechain Ducking
     pub duck_enabled: bool,
@@ -141,6 +142,7 @@ pub struct DspParams {
     // Local Music Deck (VirtualDJ-style player — bypasses mic FX chain)
     pub deck_gain_db: f32,
     pub deck_pitch_semi: f32,
+    pub deck_vocal_remove: f32,
     pub deck_pitch_mode: DeckPitchMode,
     pub deck_route_to_monitor: bool,
 
@@ -248,6 +250,7 @@ impl Default for DspParams {
             app_capture_enabled: false,
             app_capture_gain_db: -6.0,
             app_pitch_semi: 0.0,
+            app_vocal_remove: 0.0,
             app_route_to_monitor: false,
             duck_enabled: false,
             duck_mode: DuckingMode::FullBand,
@@ -258,6 +261,7 @@ impl Default for DspParams {
             duck_freq_hz: 1000.0,
             deck_gain_db: -6.0,
             deck_pitch_semi: 0.0,
+            deck_vocal_remove: 0.0,
             deck_pitch_mode: DeckPitchMode::ResampleMul,
             deck_route_to_monitor: true,
             mono_spatial_enabled: false,
@@ -362,6 +366,7 @@ pub struct AtomicDspParams {
     app_capture_enabled: AtomicBool,
     app_capture_gain_db: AtomicU32,
     app_pitch_semi: AtomicU32,
+    app_vocal_remove: AtomicU32,
     app_route_to_monitor: AtomicBool,
     duck_enabled: AtomicBool,
     duck_mode: AtomicU8,
@@ -372,6 +377,7 @@ pub struct AtomicDspParams {
     duck_freq_hz: AtomicU32,
     deck_gain_db: AtomicU32,
     deck_pitch_semi: AtomicU32,
+    deck_vocal_remove: AtomicU32,
     deck_pitch_mode: AtomicU8,
     deck_route_to_monitor: AtomicBool,
     mono_spatial_enabled: AtomicBool,
@@ -483,6 +489,7 @@ impl AtomicDspParams {
             app_capture_enabled: AtomicBool::new(params.app_capture_enabled),
             app_capture_gain_db: AtomicU32::new(params.app_capture_gain_db.to_bits()),
             app_pitch_semi: AtomicU32::new(params.app_pitch_semi.to_bits()),
+            app_vocal_remove: AtomicU32::new(params.app_vocal_remove.to_bits()),
             app_route_to_monitor: AtomicBool::new(params.app_route_to_monitor),
             duck_enabled: AtomicBool::new(params.duck_enabled),
             duck_mode: AtomicU8::new(params.duck_mode as u8),
@@ -493,6 +500,7 @@ impl AtomicDspParams {
             duck_freq_hz: AtomicU32::new(params.duck_freq_hz.to_bits()),
             deck_gain_db: AtomicU32::new(params.deck_gain_db.to_bits()),
             deck_pitch_semi: AtomicU32::new(params.deck_pitch_semi.to_bits()),
+            deck_vocal_remove: AtomicU32::new(params.deck_vocal_remove.to_bits()),
             deck_pitch_mode: AtomicU8::new(params.deck_pitch_mode as u8),
             deck_route_to_monitor: AtomicBool::new(params.deck_route_to_monitor),
             mono_spatial_enabled: AtomicBool::new(params.mono_spatial_enabled),
@@ -618,6 +626,8 @@ impl AtomicDspParams {
             .store(p.app_capture_gain_db.to_bits(), Ordering::Relaxed);
         self.app_pitch_semi
             .store(p.app_pitch_semi.to_bits(), Ordering::Relaxed);
+        self.app_vocal_remove
+            .store(p.app_vocal_remove.to_bits(), Ordering::Relaxed);
         self.app_route_to_monitor
             .store(p.app_route_to_monitor, Ordering::Relaxed);
         self.duck_enabled.store(p.duck_enabled, Ordering::Relaxed);
@@ -636,6 +646,8 @@ impl AtomicDspParams {
             .store(p.deck_gain_db.to_bits(), Ordering::Relaxed);
         self.deck_pitch_semi
             .store(p.deck_pitch_semi.to_bits(), Ordering::Relaxed);
+        self.deck_vocal_remove
+            .store(p.deck_vocal_remove.to_bits(), Ordering::Relaxed);
         self.deck_pitch_mode
             .store(p.deck_pitch_mode as u8, Ordering::Relaxed);
         self.deck_route_to_monitor
@@ -801,6 +813,7 @@ impl AtomicDspParams {
             app_capture_enabled: self.app_capture_enabled.load(Ordering::Relaxed),
             app_capture_gain_db: f32::from_bits(self.app_capture_gain_db.load(Ordering::Relaxed)),
             app_pitch_semi: f32::from_bits(self.app_pitch_semi.load(Ordering::Relaxed)),
+            app_vocal_remove: f32::from_bits(self.app_vocal_remove.load(Ordering::Relaxed)),
             app_route_to_monitor: self.app_route_to_monitor.load(Ordering::Relaxed),
             duck_enabled: self.duck_enabled.load(Ordering::Relaxed),
             duck_mode: DuckingMode::from_u8(self.duck_mode.load(Ordering::Relaxed)),
@@ -811,6 +824,7 @@ impl AtomicDspParams {
             duck_freq_hz: f32::from_bits(self.duck_freq_hz.load(Ordering::Relaxed)),
             deck_gain_db: f32::from_bits(self.deck_gain_db.load(Ordering::Relaxed)),
             deck_pitch_semi: f32::from_bits(self.deck_pitch_semi.load(Ordering::Relaxed)),
+            deck_vocal_remove: f32::from_bits(self.deck_vocal_remove.load(Ordering::Relaxed)),
             deck_pitch_mode: DeckPitchMode::from_u8(self.deck_pitch_mode.load(Ordering::Relaxed)),
             deck_route_to_monitor: self.deck_route_to_monitor.load(Ordering::Relaxed),
             mono_spatial_enabled: self.mono_spatial_enabled.load(Ordering::Relaxed),

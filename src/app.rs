@@ -97,6 +97,8 @@ pub struct AmbisonicApp {
     show_spectrum: bool,
     show_deck: bool,
     obs_black_mode: bool,
+    wf_edge_fade: bool,
+    wf_edge_fade_width: f32,
     osc_enabled: bool,
     osc_port: u16,
     osc: crate::osc::OscServer,
@@ -223,6 +225,8 @@ impl AmbisonicApp {
             show_spectrum: cfg.show_spectrum,
             show_deck: cfg.show_deck,
             obs_black_mode: cfg.obs_black_mode,
+            wf_edge_fade: cfg.wf_edge_fade,
+            wf_edge_fade_width: cfg.wf_edge_fade_width,
             osc_enabled: cfg.osc_enabled,
             osc_port: cfg.osc_port,
             osc: crate::osc::OscServer::new(),
@@ -295,6 +299,8 @@ impl AmbisonicApp {
             show_spectrum: self.show_spectrum,
             show_deck: self.show_deck,
             obs_black_mode: self.obs_black_mode,
+            wf_edge_fade: self.wf_edge_fade,
+            wf_edge_fade_width: self.wf_edge_fade_width,
             osc_enabled: self.osc_enabled,
             osc_port: self.osc_port,
             deck_play_mode: self.deck_play_mode,
@@ -975,17 +981,14 @@ impl AmbisonicApp {
         let painter = ui.painter_at(rect);
         let dark = ui.visuals().dark_mode;
         let obs_blk = self.obs_black_mode;
-        painter.rect_filled(
-            rect,
-            if obs_blk { 0.0 } else { 4.0 },
-            if obs_blk {
-                egui::Color32::BLACK
-            } else if dark {
-                egui::Color32::from_rgb(10, 12, 16)
-            } else {
-                egui::Color32::from_rgb(54, 61, 72)
-            },
-        );
+        let wf_bg = if obs_blk {
+            egui::Color32::BLACK
+        } else if dark {
+            egui::Color32::from_rgb(10, 12, 16)
+        } else {
+            egui::Color32::from_rgb(54, 61, 72)
+        };
+        painter.rect_filled(rect, if obs_blk { 0.0 } else { 4.0 }, wf_bg);
         if !obs_blk {
             painter.rect_stroke(
                 rect,
@@ -1169,6 +1172,73 @@ impl AmbisonicApp {
             );
         }
 
+        // Optional silky left/right edge fade-in / fade-out gradient mask
+        if self.wf_edge_fade {
+            let fade_w = (rect.width() * self.wf_edge_fade_width.clamp(0.05, 0.45))
+                .min(rect.width() * 0.46);
+            if fade_w >= 4.0 {
+                let [br, bg, bb, _] = wf_bg.to_array();
+                let c_solid = egui::Color32::from_rgba_unmultiplied(br, bg, bb, 255);
+                let c_mid = egui::Color32::from_rgba_unmultiplied(br, bg, bb, 105);
+                let c_clear = egui::Color32::from_rgba_unmultiplied(br, bg, bb, 0);
+                let y0 = rect.top();
+                let y1 = rect.bottom();
+                let mut fade_mesh = egui::Mesh::default();
+
+                let push_h_grad = |m: &mut egui::Mesh,
+                                   x_a: f32,
+                                   x_b: f32,
+                                   col_a: egui::Color32,
+                                   col_b: egui::Color32| {
+                    let base = m.vertices.len() as u32;
+                    m.vertices.push(egui::epaint::Vertex {
+                        pos: egui::pos2(x_a, y0),
+                        uv: egui::epaint::WHITE_UV,
+                        color: col_a,
+                    });
+                    m.vertices.push(egui::epaint::Vertex {
+                        pos: egui::pos2(x_b, y0),
+                        uv: egui::epaint::WHITE_UV,
+                        color: col_b,
+                    });
+                    m.vertices.push(egui::epaint::Vertex {
+                        pos: egui::pos2(x_b, y1),
+                        uv: egui::epaint::WHITE_UV,
+                        color: col_b,
+                    });
+                    m.vertices.push(egui::epaint::Vertex {
+                        pos: egui::pos2(x_a, y1),
+                        uv: egui::epaint::WHITE_UV,
+                        color: col_a,
+                    });
+                    m.indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
+                };
+
+                // Left fade-out (solid -> mid -> clear)
+                let lx0 = rect.left();
+                let lxm = lx0 + fade_w * 0.45;
+                let lx1 = lx0 + fade_w;
+                push_h_grad(&mut fade_mesh, lx0, lxm, c_solid, c_mid);
+                push_h_grad(&mut fade_mesh, lxm, lx1, c_mid, c_clear);
+
+                // Right fade-in (clear -> mid -> solid)
+                let rx1 = rect.right();
+                let rxm = rx1 - fade_w * 0.45;
+                let rx0 = rx1 - fade_w;
+                push_h_grad(&mut fade_mesh, rx0, rxm, c_clear, c_mid);
+                push_h_grad(&mut fade_mesh, rxm, rx1, c_mid, c_solid);
+
+                painter.add(egui::Shape::mesh(fade_mesh));
+            }
+        }
+
         // Center VirtualDJ white playhead needle + triangle caret
         painter.line_segment(
             [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
@@ -1326,7 +1396,7 @@ impl AmbisonicApp {
         let dur_sec = self.audio.deck.duration_sec();
 
         let total_w = ui.available_width();
-        let right_w = 258.0_f32;
+        let right_w = 310.0_f32;
         let left_w = (total_w - right_w - 22.0).max(200.0);
 
         ui.horizontal_top(|ui| {
@@ -1518,7 +1588,7 @@ impl AmbisonicApp {
                 |ui| {
                     ui.horizontal_top(|ui| {
                         ui.allocate_ui_with_layout(
-                            egui::vec2(54.0, 68.0),
+                            egui::vec2(50.0, 68.0),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
                                 let vol_txt = if self.params.deck_gain_db <= -59.9 {
@@ -1544,7 +1614,7 @@ impl AmbisonicApp {
                         );
 
                         ui.allocate_ui_with_layout(
-                            egui::vec2(54.0, 68.0),
+                            egui::vec2(50.0, 68.0),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
                                 let pitch_txt = format!("{:+.1}st", self.params.deck_pitch_semi);
@@ -1561,6 +1631,29 @@ impl AmbisonicApp {
                                     32.0,
                                     egui::Color32::from_rgb(195, 130, 255),
                                     pitch_txt,
+                                );
+                            },
+                        );
+
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(50.0, 68.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                let vr_txt =
+                                    format!("{:.0}%", self.params.deck_vocal_remove * 100.0);
+                                Self::draw_fl_knob(
+                                    ui,
+                                    "VOCAL-",
+                                    s.deck_vocal_remove_tip,
+                                    &mut self.params.deck_vocal_remove,
+                                    0.0,
+                                    1.0,
+                                    0.0,
+                                    false,
+                                    false,
+                                    32.0,
+                                    egui::Color32::from_rgb(255, 115, 145),
+                                    vr_txt,
                                 );
                             },
                         );
@@ -2573,6 +2666,23 @@ impl AmbisonicApp {
 
         ui.add_space(6.0);
         ui.checkbox(&mut self.obs_black_mode, s.chk_obs_black_mode);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.wf_edge_fade, s.chk_wf_edge_fade);
+            if self.wf_edge_fade {
+                let mut pct = self.wf_edge_fade_width * 100.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut pct, 5.0..=45.0)
+                            .suffix("%")
+                            .fixed_decimals(0)
+                            .text(s.sld_wf_edge_fade_width),
+                    )
+                    .changed()
+                {
+                    self.wf_edge_fade_width = (pct / 100.0).clamp(0.05, 0.45);
+                }
+            }
+        });
 
         // OSC Remote Control (UDP Receiver)
         ui.add_space(6.0);
@@ -2653,7 +2763,7 @@ impl AmbisonicApp {
                             "/mic/gain (-24..24) | /mic/mute (bool) | /mic/hpf (bool)\n\
                              /mic/trim/1..4 (-18..18) | /mic/trim_l, /mic/trim_r (-24..12)\n\
                              /monitor/enabled (bool) | /monitor/gain (-36..12)\n\
-                             /app/enabled | /app/gain (-60..6) | /app/pitch (-12..12) | /app/monitor\n\
+                             /app/enabled | /app/gain (-60..6) | /app/pitch (-12..12) | /app/vocal_remove (0..1) | /app/monitor\n\
                              /ambisonic/yaw, pitch, roll | /ambisonic/orientation (y,p,r)\n\
                              /ambisonic/angle, directivity, width, z_suppress\n\
                              /ambisonic/focus/{enabled,az,el,amount}\n\
@@ -2667,7 +2777,8 @@ impl AmbisonicApp {
                              /fx/echo{,/wet,/time,/feedback} | /fx/reverb{,/wet,/size,/decay}\n\
                              /fx/ducking{,/depth}\n\
                              /deck/play, pause, toggle, stop, next, prev, brake\n\
-                             /deck/gain (-60..6) | /deck/pitch (-12..12) | /deck/seek (0..1) | /deck/monitor",
+                             /deck/gain (-60..6) | /deck/pitch (-12..12) | /deck/vocal_remove (0..1)\n\
+                             /deck/seek (0..1) | /deck/monitor",
                         )
                         .small()
                         .monospace(),
@@ -2753,6 +2864,11 @@ impl AmbisonicApp {
             "/app/pitch" => {
                 if let Some(v) = msg.f32(0) {
                     p.app_pitch_semi = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/app/vocal_remove" => {
+                if let Some(v) = msg.f32(0) {
+                    p.app_vocal_remove = v.clamp(0.0, 1.0);
                 }
             }
             "/app/monitor" => {
@@ -3095,6 +3211,11 @@ impl AmbisonicApp {
                     p.deck_pitch_semi = v.clamp(-12.0, 12.0);
                 }
             }
+            "/deck/vocal_remove" => {
+                if let Some(v) = msg.f32(0) {
+                    p.deck_vocal_remove = v.clamp(0.0, 1.0);
+                }
+            }
             "/deck/monitor" => {
                 if let Some(b) = msg.bool(0) {
                     p.deck_route_to_monitor = b;
@@ -3323,7 +3444,7 @@ impl AmbisonicApp {
                     }
                 });
             ui.add_space(4.0);
-            ui.columns(2, |cols| {
+            ui.columns(3, |cols| {
                 let g_txt = if self.params.app_capture_gain_db <= -59.9 {
                     "-∞ dB".to_string()
                 } else {
@@ -3357,6 +3478,21 @@ impl AmbisonicApp {
                     32.0,
                     egui::Color32::from_rgb(195, 130, 255),
                     p_txt,
+                );
+                let vr_txt = format!("{:.0}%", self.params.app_vocal_remove * 100.0);
+                Self::draw_fl_knob(
+                    &mut cols[2],
+                    "VOCAL-",
+                    s.deck_vocal_remove_tip,
+                    &mut self.params.app_vocal_remove,
+                    0.0,
+                    1.0,
+                    0.0,
+                    false,
+                    false,
+                    32.0,
+                    egui::Color32::from_rgb(255, 115, 145),
+                    vr_txt,
                 );
             });
             ui.checkbox(&mut self.params.app_route_to_monitor, s.chk_app_to_monitor);
@@ -6129,11 +6265,6 @@ impl eframe::App for AmbisonicApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.tray.is_available()
-                            && Self::vscode_menu_btn(ui, s.btn_hide_to_tray, false).clicked()
-                        {
-                            self.hide_to_tray(ctx, frame);
-                        }
                         let prev_lang = self.language;
                         egui::ComboBox::from_id_salt("lang_selector")
                             .selected_text(self.language.display_name())
@@ -6167,13 +6298,6 @@ impl eframe::App for AmbisonicApp {
                     if Self::vscode_menu_btn(ui, s.toggle_deck, self.show_deck).clicked() {
                         self.show_deck = !self.show_deck;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.tray.is_available()
-                            && Self::vscode_menu_btn(ui, s.btn_hide_to_tray, false).clicked()
-                        {
-                            self.hide_to_tray(ctx, frame);
-                        }
-                    });
                 });
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6288,30 +6412,44 @@ impl eframe::App for AmbisonicApp {
                                     -24.0,
                                     12.0,
                                 );
-                            });
 
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(&self.audio.status_message)
-                                    .small()
-                                    .color(if self.audio.is_running {
-                                        if dark_m {
-                                            egui::Color32::from_rgb(110, 225, 150)
-                                        } else {
-                                            egui::Color32::from_rgb(18, 138, 68)
-                                        }
-                                    } else if dark_m {
-                                        egui::Color32::from_gray(170)
+                                // Live status & buffer telemetry tucked right beneath Output 2ch
+                                // so they remain 100% visible even when Spectrum is hidden!
+                                cols[1].add_space(3.0);
+                                let status_col = if self.audio.is_running {
+                                    if dark_m {
+                                        egui::Color32::from_rgb(110, 225, 150)
                                     } else {
-                                        egui::Color32::from_gray(80)
-                                    }),
-                            );
-                            if self.audio.is_running {
-                                let sr = self.audio.active_sample_rate.max(1) as f32;
-                                let buf_ms = (self.telemetry.buffer_frames as f32 / sr) * 1000.0;
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}: {:5.1} ms ({:4} {}) | {}: {:4} | {}: {:4}",
+                                        egui::Color32::from_rgb(18, 138, 68)
+                                    }
+                                } else if dark_m {
+                                    egui::Color32::from_gray(170)
+                                } else {
+                                    egui::Color32::from_gray(80)
+                                };
+                                cols[1].add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&self.audio.status_message)
+                                            .small()
+                                            .color(status_col),
+                                    )
+                                    .truncate(),
+                                );
+
+                                if self.audio.is_running {
+                                    let sr = self.audio.active_sample_rate.max(1) as f32;
+                                    let buf_ms = (self.telemetry.buffer_frames as f32 / sr) * 1000.0;
+                                    let buf_txt = format!(
+                                        "{}:{:.1}ms({}) {}:{}/{}",
+                                        s.lbl_buffer,
+                                        buf_ms,
+                                        self.telemetry.buffer_frames,
+                                        s.lbl_underruns,
+                                        self.telemetry.underruns,
+                                        self.telemetry.overruns
+                                    );
+                                    let buf_tip = format!(
+                                        "{}: {:.1} ms ({} {}) | {}: {} | {}: {}",
                                         s.lbl_buffer,
                                         buf_ms,
                                         self.telemetry.buffer_frames,
@@ -6320,16 +6458,24 @@ impl eframe::App for AmbisonicApp {
                                         self.telemetry.underruns,
                                         s.lbl_overruns,
                                         self.telemetry.overruns
-                                    ))
-                                    .small()
-                                    .monospace()
-                                    .color(if dark_m {
-                                        egui::Color32::from_gray(155)
-                                    } else {
-                                        egui::Color32::from_gray(75)
-                                    }),
-                                );
-                            }
+                                    );
+                                    cols[1]
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(buf_txt)
+                                                    .small()
+                                                    .monospace()
+                                                    .color(if dark_m {
+                                                        egui::Color32::from_gray(155)
+                                                    } else {
+                                                        egui::Color32::from_gray(75)
+                                                    }),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(buf_tip);
+                                }
+                            });
                         },
                     );
 
