@@ -1,4 +1,5 @@
 pub mod autotune;
+pub mod binaural;
 pub mod denoise;
 pub mod ducking;
 pub mod fx;
@@ -9,6 +10,8 @@ use std::f32::consts::{FRAC_1_SQRT_2, PI};
 
 use glam::{Quat, Vec3};
 
+use crate::dsp::binaural::{BinauralParams, MonoBinauralSpatializer};
+use crate::dsp::denoise::BFormatSpectralDenoiser;
 use crate::dsp::fx::OutputFxChain;
 use crate::state::{DecodeMode, DspParams, InputMode, MountOrientation, Telemetry};
 
@@ -265,15 +268,36 @@ pub fn soft_limit(x: f32) -> f32 {
     }
 }
 
+/// One-pole exponential smoothing coefficient for a given time constant (seconds).
+#[inline]
+pub fn smooth_coeff(time_sec: f32, sample_rate: f32) -> f32 {
+    (1.0 - (-1.0 / (time_sec.max(1e-4) * sample_rate.max(1.0))).exp()).clamp(1e-5, 1.0)
+}
+
 /// Real-time Ambisonic DSP processor (zero heap allocations).
 pub struct DspProcessor {
     hpf: [OnePoleHpf; 2],
+    b_denoiser: BFormatSpectralDenoiser,
+    binaural: MonoBinauralSpatializer,
     fx: OutputFxChain,
+    last_denoise_status: u8,
     doa_smooth: Vec3,
     energy_smooth: f32,
     doa_alpha: f32,
     focus_gain_smooth: [f32; 2],
     gain_alpha: f32,
+    // Parameter smoothers to eliminate zipper noise & toggle pops
+    param_alpha: f32,
+    sm_initialized: bool,
+    trim_gain_sm: [f32; 4],
+    yaw_sm: f32,
+    pitch_sm: f32,
+    roll_sm: f32,
+    angle_sm: f32,
+    directivity_sm: f32,
+    width_sm: f32,
+    binaural_mix_sm: f32,
+    out_gain_lr_sm: [f32; 2],
 }
 
 impl DspProcessor {
@@ -283,25 +307,86 @@ impl DspProcessor {
         let doa_alpha = (1.0 - (-1.0 / (0.08 * sr)).exp()).clamp(1e-5, 0.05);
         // ~25 ms gain smoothing for click-free Spatial Focus panning.
         let gain_alpha = (1.0 - (-1.0 / (0.025 * sr)).exp()).clamp(1e-5, 0.1);
+        // ~12 ms parameter smoothing for click-free knob turns & mode toggles.
+        let param_alpha = smooth_coeff(0.012, sr);
         Self {
             hpf: [OnePoleHpf::new(80.0, sr), OnePoleHpf::new(80.0, sr)],
+            b_denoiser: BFormatSpectralDenoiser::new(sr),
+            binaural: MonoBinauralSpatializer::new(sr),
             fx: OutputFxChain::new(sr),
+            last_denoise_status: 0,
             doa_smooth: Vec3::ZERO,
             energy_smooth: 0.0,
             doa_alpha,
             focus_gain_smooth: [1.0, 1.0],
             gain_alpha,
+            param_alpha,
+            sm_initialized: false,
+            trim_gain_sm: [1.0; 4],
+            yaw_sm: 0.0,
+            pitch_sm: 0.0,
+            roll_sm: 0.0,
+            angle_sm: 90.0,
+            directivity_sm: 0.5,
+            width_sm: 1.0,
+            binaural_mix_sm: 0.0,
+            out_gain_lr_sm: [1.0; 2],
         }
     }
 
     /// Process one up-to-4-channel input sample frame and return 2-channel stereo `[L, R]`.
     #[inline]
     pub fn process_frame(&mut self, input: [f32; 4], params: &DspParams) -> [f32; 2] {
-        // 1. Per-channel trim + NaN guard
+        // 0. Smooth continuous parameters & toggles (snap on first frame for zero startup transient)
+        let target_trims = [
+            db_to_linear(params.channel_trim_db[0]),
+            db_to_linear(params.channel_trim_db[1]),
+            db_to_linear(params.channel_trim_db[2]),
+            db_to_linear(params.channel_trim_db[3]),
+        ];
+        let target_bin_mix = if params.mono_spatial_enabled { 1.0 } else { 0.0 };
+        let base_out = if params.muted {
+            0.0
+        } else {
+            db_to_linear(params.output_gain_db)
+        };
+        let target_out_lr = [
+            base_out * db_to_linear(params.output_lr_trim_db[0]),
+            base_out * db_to_linear(params.output_lr_trim_db[1]),
+        ];
+
+        if !self.sm_initialized {
+            self.trim_gain_sm = target_trims;
+            self.yaw_sm = params.yaw_deg;
+            self.pitch_sm = params.pitch_deg;
+            self.roll_sm = params.roll_deg;
+            self.angle_sm = params.stereo_angle_deg;
+            self.directivity_sm = params.directivity;
+            self.width_sm = params.stereo_width;
+            self.binaural_mix_sm = target_bin_mix;
+            self.out_gain_lr_sm = target_out_lr;
+            self.sm_initialized = true;
+        } else {
+            let pa = self.param_alpha;
+            for i in 0..4 {
+                self.trim_gain_sm[i] += (target_trims[i] - self.trim_gain_sm[i]) * pa;
+            }
+            self.yaw_sm += (params.yaw_deg - self.yaw_sm) * pa;
+            self.pitch_sm += (params.pitch_deg - self.pitch_sm) * pa;
+            self.roll_sm += (params.roll_deg - self.roll_sm) * pa;
+            self.angle_sm += (params.stereo_angle_deg - self.angle_sm) * pa;
+            self.directivity_sm += (params.directivity - self.directivity_sm) * pa;
+            self.width_sm += (params.stereo_width - self.width_sm) * pa;
+            self.binaural_mix_sm += (target_bin_mix - self.binaural_mix_sm) * pa;
+            self.out_gain_lr_sm[0] += (target_out_lr[0] - self.out_gain_lr_sm[0]) * pa;
+            self.out_gain_lr_sm[1] += (target_out_lr[1] - self.out_gain_lr_sm[1]) * pa;
+        }
+
+        // 1. Per-channel smoothed trim + NaN guard
         let mut trimmed = [0.0_f32; 4];
         for i in 0..4 {
             let s = if input[i].is_finite() { input[i] } else { 0.0 };
-            trimmed[i] = s * db_to_linear(params.channel_trim_db[i]);
+            trimmed[i] = s * self.trim_gain_sm[i];
         }
 
         let mut stereo = match params.input_mode {
@@ -309,14 +394,23 @@ impl DspProcessor {
                 // 2. A-format -> B-format (AmbiX ACN/SN3D)
                 let b_raw = a_to_b_ambix(trimmed);
 
-                // 3. Apply mount + user 3D rotation
+                // 3. Apply mount + smoothed user 3D rotation
                 let rot = total_rotation_quat(
                     params.mount,
-                    params.yaw_deg,
-                    params.pitch_deg,
-                    params.roll_deg,
+                    self.yaw_sm,
+                    self.pitch_sm,
+                    self.roll_sm,
                 );
                 let b_rot = rotate_b_format(b_raw, rot);
+                // 3b. B-Format 4-channel linked stationary denoiser BEFORE DOA & Spatial FX
+                // so fan/AC noise never pulls the 3D DOA arrow or Spatial Focus off-target.
+                let b_rot = self.b_denoiser.process(
+                    b_rot,
+                    params.denoise_enabled,
+                    params.denoise_strength,
+                    params.denoise_max_cut_db,
+                    params.denoise_learn_seq,
+                );
                 let b_rot = apply_b_format_spatial_fx(b_rot, params);
 
                 // 4. Update smoothed pseudo-intensity DOA vector: I = W * (X, Y, Z)
@@ -330,15 +424,15 @@ impl DspProcessor {
                 let mut s = decode_b_to_stereo(
                     b_rot,
                     params.decode_mode,
-                    params.stereo_angle_deg,
-                    params.directivity,
-                    params.stereo_width,
+                    self.angle_sm,
+                    self.directivity_sm,
+                    self.width_sm,
                 );
 
                 // 5b. Smooth non-inverting DOA spatial focus in SpatialFocus mode
                 let target_focus_gains = if params.decode_mode == DecodeMode::SpatialFocus {
                     let (doa_dir, doa_strength) = self.doa_telemetry();
-                    spatial_focus_gains(doa_dir.y, doa_strength, params.stereo_width)
+                    spatial_focus_gains(doa_dir.y, doa_strength, self.width_sm)
                 } else {
                     [1.0, 1.0]
                 };
@@ -358,7 +452,7 @@ impl DspProcessor {
                 [trimmed[0], trimmed[1]]
             }
             InputMode::DirectMono => {
-                // Bypass Ambisonic A->B & 3D decode; duplicate Ch 1 to [L, R] into 2ch FX chain
+                // Bypass Ambisonic A->B & 3D decode; duplicate Ch 1 (binaural crossfades below)
                 let a = self.doa_alpha;
                 self.doa_smooth *= 1.0 - a;
                 self.energy_smooth *= 1.0 - a;
@@ -366,21 +460,53 @@ impl DspProcessor {
             }
         };
 
-        // 6. Optional 80 Hz HPF -> 2ch Output FX Chain (Gate -> 3-Band EQ -> Comp -> Reverb)
+        // Smooth click-free crossfade into Mono -> Binaural spatializer when enabled or fading out
+        if self.binaural_mix_sm > 1e-4 || params.mono_spatial_enabled {
+            let mono_mix = if params.input_mode == InputMode::DirectMono {
+                trimmed[0]
+            } else {
+                0.5 * (stereo[0] + stereo[1])
+            };
+            let bin = self.binaural.process(
+                mono_mix,
+                BinauralParams {
+                    src_x: params.mono_src_x,
+                    src_y: params.mono_src_y,
+                    head_x: params.mono_head_x,
+                    head_y: params.mono_head_y,
+                    head_yaw_deg: params.mono_head_yaw_deg,
+                    ear_spacing_m: params.mono_ear_spacing_m,
+                    room_amount: params.mono_room_amount,
+                },
+            );
+            let m = self.binaural_mix_sm;
+            stereo = [
+                stereo[0] * (1.0 - m) + bin[0] * m,
+                stereo[1] * (1.0 - m) + bin[1] * m,
+            ];
+        }
+
+        // 6. Optional 80 Hz HPF -> 2ch Output FX Chain (skip 2ch denoiser in Ambisonic mode
+        // because B-Format 4ch linked denoiser already ran before DOA & decoding)
         if params.hpf_enabled {
             stereo[0] = self.hpf[0].process(stereo[0]);
             stereo[1] = self.hpf[1].process(stereo[1]);
         }
-        stereo = self.fx.process(stereo, params);
-
-        // 7. Output gain + per-channel L/R fader trim + soft limiter + mute (with NaN guard)
-        let out_gain = if params.muted {
-            0.0
+        let used_bformat_denoiser = params.input_mode == InputMode::Ambisonic4ch;
+        stereo = if used_bformat_denoiser {
+            self.fx.process_skip_denoiser(stereo, params)
         } else {
-            db_to_linear(params.output_gain_db)
+            self.fx.process(stereo, params)
         };
-        let l = stereo[0] * out_gain * db_to_linear(params.output_lr_trim_db[0]);
-        let r = stereo[1] * out_gain * db_to_linear(params.output_lr_trim_db[1]);
+        self.last_denoise_status = if used_bformat_denoiser {
+            self.b_denoiser.status_code()
+        } else {
+            self.fx.denoise_status()
+        };
+
+        // 7. Smoothed output gain + L/R trim + mute + soft limiter (with NaN guard)
+        let l = stereo[0] * self.out_gain_lr_sm[0];
+        let r = stereo[1] * self.out_gain_lr_sm[1];
         stereo[0] = if l.is_finite() { soft_limit(l) } else { 0.0 };
         stereo[1] = if r.is_finite() { soft_limit(r) } else { 0.0 };
 
@@ -390,7 +516,7 @@ impl DspProcessor {
     /// Current spectral denoiser learning status (0=unlearned, 1..=100=learning%, 101=ready).
     #[inline]
     pub fn denoise_status(&self) -> u8 {
-        self.fx.denoise_status()
+        self.last_denoise_status
     }
 
     /// Packed live Auto-Tune detected/target MIDI note `(det << 8) | target` (0 = unvoiced).

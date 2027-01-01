@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, O
 
 use glam::Vec3;
 
+use crate::audio::deck::DeckPitchMode;
 use crate::dsp::autotune::AutoTuneScale;
 use crate::dsp::ducking::DuckingMode;
 use crate::dsp::spectrum::SPECTRUM_BANDS;
@@ -137,6 +138,21 @@ pub struct DspParams {
     pub duck_depth_db: f32,
     pub duck_release_ms: f32,
     pub duck_freq_hz: f32,
+    // Local Music Deck (VirtualDJ-style player — bypasses mic FX chain)
+    pub deck_gain_db: f32,
+    pub deck_pitch_semi: f32,
+    pub deck_pitch_mode: DeckPitchMode,
+    pub deck_route_to_monitor: bool,
+
+    // Mono -> Binaural Virtual Stereo Spatializer (configurable ears & source on 2D stage)
+    pub mono_spatial_enabled: bool,
+    pub mono_src_x: f32,
+    pub mono_src_y: f32,
+    pub mono_head_x: f32,
+    pub mono_head_y: f32,
+    pub mono_head_yaw_deg: f32,
+    pub mono_ear_spacing_m: f32,
+    pub mono_room_amount: f32,
 
     // 2-channel output FX chain
     pub denoise_enabled: bool,
@@ -240,6 +256,18 @@ impl Default for DspParams {
             duck_depth_db: 10.0,
             duck_release_ms: 300.0,
             duck_freq_hz: 1000.0,
+            deck_gain_db: -6.0,
+            deck_pitch_semi: 0.0,
+            deck_pitch_mode: DeckPitchMode::ResampleMul,
+            deck_route_to_monitor: true,
+            mono_spatial_enabled: false,
+            mono_src_x: 0.75,
+            mono_src_y: 0.0,
+            mono_head_x: 0.0,
+            mono_head_y: 0.0,
+            mono_head_yaw_deg: 0.0,
+            mono_ear_spacing_m: 0.18,
+            mono_room_amount: 0.20,
             denoise_enabled: false,
             denoise_strength: 0.75,
             denoise_max_cut_db: 18.0,
@@ -342,6 +370,18 @@ pub struct AtomicDspParams {
     duck_depth_db: AtomicU32,
     duck_release_ms: AtomicU32,
     duck_freq_hz: AtomicU32,
+    deck_gain_db: AtomicU32,
+    deck_pitch_semi: AtomicU32,
+    deck_pitch_mode: AtomicU8,
+    deck_route_to_monitor: AtomicBool,
+    mono_spatial_enabled: AtomicBool,
+    mono_src_x: AtomicU32,
+    mono_src_y: AtomicU32,
+    mono_head_x: AtomicU32,
+    mono_head_y: AtomicU32,
+    mono_head_yaw_deg: AtomicU32,
+    mono_ear_spacing_m: AtomicU32,
+    mono_room_amount: AtomicU32,
     denoise_enabled: AtomicBool,
     denoise_strength: AtomicU32,
     denoise_max_cut_db: AtomicU32,
@@ -451,6 +491,18 @@ impl AtomicDspParams {
             duck_depth_db: AtomicU32::new(params.duck_depth_db.to_bits()),
             duck_release_ms: AtomicU32::new(params.duck_release_ms.to_bits()),
             duck_freq_hz: AtomicU32::new(params.duck_freq_hz.to_bits()),
+            deck_gain_db: AtomicU32::new(params.deck_gain_db.to_bits()),
+            deck_pitch_semi: AtomicU32::new(params.deck_pitch_semi.to_bits()),
+            deck_pitch_mode: AtomicU8::new(params.deck_pitch_mode as u8),
+            deck_route_to_monitor: AtomicBool::new(params.deck_route_to_monitor),
+            mono_spatial_enabled: AtomicBool::new(params.mono_spatial_enabled),
+            mono_src_x: AtomicU32::new(params.mono_src_x.to_bits()),
+            mono_src_y: AtomicU32::new(params.mono_src_y.to_bits()),
+            mono_head_x: AtomicU32::new(params.mono_head_x.to_bits()),
+            mono_head_y: AtomicU32::new(params.mono_head_y.to_bits()),
+            mono_head_yaw_deg: AtomicU32::new(params.mono_head_yaw_deg.to_bits()),
+            mono_ear_spacing_m: AtomicU32::new(params.mono_ear_spacing_m.to_bits()),
+            mono_room_amount: AtomicU32::new(params.mono_room_amount.to_bits()),
             denoise_enabled: AtomicBool::new(params.denoise_enabled),
             denoise_strength: AtomicU32::new(params.denoise_strength.to_bits()),
             denoise_max_cut_db: AtomicU32::new(params.denoise_max_cut_db.to_bits()),
@@ -580,6 +632,30 @@ impl AtomicDspParams {
             .store(p.duck_release_ms.to_bits(), Ordering::Relaxed);
         self.duck_freq_hz
             .store(p.duck_freq_hz.to_bits(), Ordering::Relaxed);
+        self.deck_gain_db
+            .store(p.deck_gain_db.to_bits(), Ordering::Relaxed);
+        self.deck_pitch_semi
+            .store(p.deck_pitch_semi.to_bits(), Ordering::Relaxed);
+        self.deck_pitch_mode
+            .store(p.deck_pitch_mode as u8, Ordering::Relaxed);
+        self.deck_route_to_monitor
+            .store(p.deck_route_to_monitor, Ordering::Relaxed);
+        self.mono_spatial_enabled
+            .store(p.mono_spatial_enabled, Ordering::Relaxed);
+        self.mono_src_x
+            .store(p.mono_src_x.to_bits(), Ordering::Relaxed);
+        self.mono_src_y
+            .store(p.mono_src_y.to_bits(), Ordering::Relaxed);
+        self.mono_head_x
+            .store(p.mono_head_x.to_bits(), Ordering::Relaxed);
+        self.mono_head_y
+            .store(p.mono_head_y.to_bits(), Ordering::Relaxed);
+        self.mono_head_yaw_deg
+            .store(p.mono_head_yaw_deg.to_bits(), Ordering::Relaxed);
+        self.mono_ear_spacing_m
+            .store(p.mono_ear_spacing_m.to_bits(), Ordering::Relaxed);
+        self.mono_room_amount
+            .store(p.mono_room_amount.to_bits(), Ordering::Relaxed);
         self.denoise_enabled
             .store(p.denoise_enabled, Ordering::Relaxed);
         self.denoise_strength
@@ -733,6 +809,18 @@ impl AtomicDspParams {
             duck_depth_db: f32::from_bits(self.duck_depth_db.load(Ordering::Relaxed)),
             duck_release_ms: f32::from_bits(self.duck_release_ms.load(Ordering::Relaxed)),
             duck_freq_hz: f32::from_bits(self.duck_freq_hz.load(Ordering::Relaxed)),
+            deck_gain_db: f32::from_bits(self.deck_gain_db.load(Ordering::Relaxed)),
+            deck_pitch_semi: f32::from_bits(self.deck_pitch_semi.load(Ordering::Relaxed)),
+            deck_pitch_mode: DeckPitchMode::from_u8(self.deck_pitch_mode.load(Ordering::Relaxed)),
+            deck_route_to_monitor: self.deck_route_to_monitor.load(Ordering::Relaxed),
+            mono_spatial_enabled: self.mono_spatial_enabled.load(Ordering::Relaxed),
+            mono_src_x: f32::from_bits(self.mono_src_x.load(Ordering::Relaxed)),
+            mono_src_y: f32::from_bits(self.mono_src_y.load(Ordering::Relaxed)),
+            mono_head_x: f32::from_bits(self.mono_head_x.load(Ordering::Relaxed)),
+            mono_head_y: f32::from_bits(self.mono_head_y.load(Ordering::Relaxed)),
+            mono_head_yaw_deg: f32::from_bits(self.mono_head_yaw_deg.load(Ordering::Relaxed)),
+            mono_ear_spacing_m: f32::from_bits(self.mono_ear_spacing_m.load(Ordering::Relaxed)),
+            mono_room_amount: f32::from_bits(self.mono_room_amount.load(Ordering::Relaxed)),
             denoise_enabled: self.denoise_enabled.load(Ordering::Relaxed),
             denoise_strength: f32::from_bits(self.denoise_strength.load(Ordering::Relaxed)),
             denoise_max_cut_db: f32::from_bits(self.denoise_max_cut_db.load(Ordering::Relaxed)),

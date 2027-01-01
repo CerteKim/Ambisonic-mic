@@ -1,9 +1,12 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 mod config;
 mod dsp;
 mod i18n;
 mod icon;
+mod osc;
 mod render;
 mod state;
 mod tray;
@@ -45,11 +48,13 @@ fn main() -> eframe::Result<()> {
         height: 64,
     };
 
+    let startup_cfg = config::AppConfig::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
             .with_icon(Arc::new(window_icon))
-            .with_inner_size([1180.0, 760.0])
+            .with_inner_size([startup_cfg.window_width, startup_cfg.window_height])
+            .with_maximized(startup_cfg.window_maximized)
             .with_min_inner_size([360.0, 540.0]),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration {

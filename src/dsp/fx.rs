@@ -79,7 +79,9 @@ impl StereoNoiseGate {
     }
 }
 
-/// Direct Form II Transposed biquad filter (zero allocations).
+/// Direct Form II Transposed biquad filter with click-free coefficient smoothing (zero allocations).
+/// Because the 2nd-order Schur-Cohn stability region in (a1, a2) is convex, exponential
+/// interpolation between any two stable biquad coefficient sets is guaranteed stable.
 #[derive(Clone, Copy)]
 struct Biquad {
     b0: f32,
@@ -87,25 +89,45 @@ struct Biquad {
     b2: f32,
     a1: f32,
     a2: f32,
+    t_b0: f32,
+    t_b1: f32,
+    t_b2: f32,
+    t_a1: f32,
+    t_a2: f32,
+    smooth_alpha: f32,
+    initialized: bool,
     z1: [f32; 2],
     z2: [f32; 2],
 }
 
 impl Default for Biquad {
     fn default() -> Self {
+        Self::new(48_000.0)
+    }
+}
+
+impl Biquad {
+    fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        // ~8 ms coefficient smoothing removes EQ / filter zipper noise without sluggishness
+        let smooth_alpha = crate::dsp::smooth_coeff(0.008, sr);
         Self {
             b0: 1.0,
             b1: 0.0,
             b2: 0.0,
             a1: 0.0,
             a2: 0.0,
+            t_b0: 1.0,
+            t_b1: 0.0,
+            t_b2: 0.0,
+            t_a1: 0.0,
+            t_a2: 0.0,
+            smooth_alpha,
+            initialized: false,
             z1: [0.0; 2],
             z2: [0.0; 2],
         }
     }
-}
-
-impl Biquad {
     fn set_low_shelf(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
         if gain_db.abs() < 0.05 {
             self.set_bypass();
@@ -216,24 +238,35 @@ impl Biquad {
     }
 
     fn set_bypass(&mut self) {
-        self.b0 = 1.0;
-        self.b1 = 0.0;
-        self.b2 = 0.0;
-        self.a1 = 0.0;
-        self.a2 = 0.0;
+        self.set_coeffs(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     }
 
     fn set_coeffs(&mut self, b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) {
         let inv_a0 = 1.0 / a0;
-        self.b0 = b0 * inv_a0;
-        self.b1 = b1 * inv_a0;
-        self.b2 = b2 * inv_a0;
-        self.a1 = a1 * inv_a0;
-        self.a2 = a2 * inv_a0;
+        self.t_b0 = b0 * inv_a0;
+        self.t_b1 = b1 * inv_a0;
+        self.t_b2 = b2 * inv_a0;
+        self.t_a1 = a1 * inv_a0;
+        self.t_a2 = a2 * inv_a0;
+        if !self.initialized {
+            self.b0 = self.t_b0;
+            self.b1 = self.t_b1;
+            self.b2 = self.t_b2;
+            self.a1 = self.t_a1;
+            self.a2 = self.t_a2;
+            self.initialized = true;
+        }
     }
 
     #[inline]
     fn process_stereo(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let a = self.smooth_alpha;
+        self.b0 += (self.t_b0 - self.b0) * a;
+        self.b1 += (self.t_b1 - self.b1) * a;
+        self.b2 += (self.t_b2 - self.b2) * a;
+        self.a1 += (self.t_a1 - self.a1) * a;
+        self.a2 += (self.t_a2 - self.a2) * a;
+
         let mut out = [0.0_f32; 2];
         for ch in 0..2 {
             let x = input[ch];
@@ -251,10 +284,10 @@ impl Biquad {
         let (s1, c1) = w.sin_cos();
         let (s2, c2) = (2.0 * w).sin_cos();
 
-        let num_re = self.b0 + self.b1 * c1 + self.b2 * c2;
-        let num_im = -(self.b1 * s1 + self.b2 * s2);
-        let den_re = 1.0 + self.a1 * c1 + self.a2 * c2;
-        let den_im = -(self.a1 * s1 + self.a2 * s2);
+        let num_re = self.t_b0 + self.t_b1 * c1 + self.t_b2 * c2;
+        let num_im = -(self.t_b1 * s1 + self.t_b2 * s2);
+        let den_re = 1.0 + self.t_a1 * c1 + self.t_a2 * c2;
+        let den_im = -(self.t_a1 * s1 + self.t_a2 * s2);
 
         let num_sq = num_re * num_re + num_im * num_im;
         let den_sq = (den_re * den_re + den_im * den_im).max(1e-12);
@@ -395,13 +428,14 @@ pub struct StereoEq3Band {
 
 impl StereoEq3Band {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
         Self {
-            sr: sample_rate.max(1.0),
-            low_cut: Biquad::default(),
-            low: Biquad::default(),
-            mid: Biquad::default(),
-            high: Biquad::default(),
-            high_cut: Biquad::default(),
+            sr,
+            low_cut: Biquad::new(sr),
+            low: Biquad::new(sr),
+            mid: Biquad::new(sr),
+            high: Biquad::new(sr),
+            high_cut: Biquad::new(sr),
             last_low_cut: EQ_LOW_CUT_RANGE.0,
             last_high_cut: EQ_HIGH_CUT_RANGE.1,
             last_gains: [0.0; 3],
@@ -484,6 +518,9 @@ pub struct StereoCompressor {
     env_db: f32,
     attack_alpha: f32,
     release_alpha: f32,
+    makeup_gain_sm: f32,
+    makeup_alpha: f32,
+    sm_init: bool,
 }
 
 impl StereoCompressor {
@@ -493,6 +530,9 @@ impl StereoCompressor {
             env_db: -100.0,
             attack_alpha: 1.0 - (-1.0 / (0.008 * sr)).exp(),
             release_alpha: 1.0 - (-1.0 / (0.100 * sr)).exp(),
+            makeup_gain_sm: 1.0,
+            makeup_alpha: crate::dsp::smooth_coeff(0.010, sr),
+            sm_init: false,
         }
     }
 
@@ -530,13 +570,20 @@ impl StereoCompressor {
             over * (1.0 - 1.0 / ratio)
         };
 
-        let gain = db_to_linear(makeup_db - reduction_db);
+        let target_makeup = db_to_linear(makeup_db);
+        if !self.sm_init {
+            self.makeup_gain_sm = target_makeup;
+            self.sm_init = true;
+        } else {
+            self.makeup_gain_sm += (target_makeup - self.makeup_gain_sm) * self.makeup_alpha;
+        }
+        let gain = self.makeup_gain_sm * db_to_linear(-reduction_db);
         [stereo[0] * gain, stereo[1] * gain]
     }
 }
 
-/// Low-pass feedback comb filter with pre-allocated delay line and dynamic read-tap `size`
-/// (zero runtime allocations).
+/// Low-pass feedback comb filter with pre-allocated delay line and fractional read-tap
+/// for silky, click-free Room Size modulation (zero runtime allocations).
 struct CombFilter {
     buf: Vec<f32>,
     write_idx: usize,
@@ -553,15 +600,18 @@ impl CombFilter {
     }
 
     #[inline]
-    fn process(&mut self, input: f32, delay_samples: usize, feedback: f32, damp1: f32, damp2: f32) -> f32 {
+    fn process(&mut self, input: f32, delay_samples: f32, feedback: f32, damp1: f32, damp2: f32) -> f32 {
         let len = self.buf.len();
-        let d = delay_samples.clamp(8, len - 1);
-        let read_idx = if self.write_idx >= d {
-            self.write_idx - d
+        let d = delay_samples.clamp(8.0, (len - 2) as f32);
+        let d_int = d.floor() as usize;
+        let frac = d - d_int as f32;
+        let idx0 = if self.write_idx >= d_int {
+            self.write_idx - d_int
         } else {
-            self.write_idx + len - d
+            self.write_idx + len - d_int
         };
-        let out = self.buf[read_idx];
+        let idx1 = if idx0 == 0 { len - 1 } else { idx0 - 1 };
+        let out = self.buf[idx0] + (self.buf[idx1] - self.buf[idx0]) * frac;
         self.filter_store = out * damp2 + self.filter_store * damp1;
         // Flush denormals to zero
         if self.filter_store.abs() < 1e-20 || !self.filter_store.is_finite() {
@@ -624,6 +674,13 @@ pub struct StereoReverb {
     combs_r: [CombFilter; 8],
     allpass_l: [AllpassFilter; 4],
     allpass_r: [AllpassFilter; 4],
+    // Smoothers for click-free knob turns (PRE-DELAY, ROOM SIZE, WET, STEREO SEP)
+    smooth_alpha: f32,
+    sm_init: bool,
+    pd_sm: f32,
+    size_sm: f32,
+    wet_sm: f32,
+    sep_sm: f32,
 }
 
 impl StereoReverb {
@@ -653,6 +710,12 @@ impl StereoReverb {
             combs_r: comb_base_lens.map(|l| CombFilter::new(l + spread + 4)),
             allpass_l: ap_tunings.map(|t| AllpassFilter::new(scaled(t))),
             allpass_r: ap_tunings.map(|t| AllpassFilter::new(scaled(t) + spread)),
+            smooth_alpha: crate::dsp::smooth_coeff(0.018, sr),
+            sm_init: false,
+            pd_sm: 0.0,
+            size_sm: 0.6,
+            wet_sm: 0.25,
+            sep_sm: 1.0,
         }
     }
 
@@ -660,6 +723,25 @@ impl StereoReverb {
     pub fn process(&mut self, stereo: [f32; 2], params: &DspParams) -> [f32; 2] {
         if !params.reverb_enabled {
             return stereo;
+        }
+
+        let target_pd = (params.reverb_pre_delay_ms.clamp(0.0, 120.0) * 0.001 * self.sr)
+            .min((self.predelay_buf.len() - 2) as f32);
+        let target_size = params.reverb_room_size.clamp(0.2, 1.0);
+        let target_wet = params.reverb_wet.clamp(0.0, 1.0);
+        let target_sep = params.reverb_stereo_sep.clamp(0.0, 2.0);
+        if !self.sm_init {
+            self.pd_sm = target_pd;
+            self.size_sm = target_size;
+            self.wet_sm = target_wet;
+            self.sep_sm = target_sep;
+            self.sm_init = true;
+        } else {
+            let a = self.smooth_alpha;
+            self.pd_sm += (target_pd - self.pd_sm) * a;
+            self.size_sm += (target_size - self.size_sm) * a;
+            self.wet_sm += (target_wet - self.wet_sm) * a;
+            self.sep_sm += (target_sep - self.sep_sm) * a;
         }
 
         // 1. Input Low Cut (HPF) & High Cut (LPF) so mud and harsh sibilance stay out of the tank
@@ -682,25 +764,30 @@ impl StereoReverb {
             shaped[ch] = lp;
         }
 
-        // 2. Pre-Delay (0..120 ms)
+        // 2. Smooth fractional Pre-Delay (0..120 ms)
         let pd_len = self.predelay_buf.len();
-        let pd_samples = ((params.reverb_pre_delay_ms.clamp(0.0, 120.0) * 0.001 * self.sr).round()
-            as usize)
-            .min(pd_len - 1);
         self.predelay_buf[self.predelay_idx] = shaped;
-        let read_idx = if self.predelay_idx >= pd_samples {
-            self.predelay_idx - pd_samples
+        let pd_int = self.pd_sm.floor() as usize;
+        let pd_frac = self.pd_sm - pd_int as f32;
+        let idx0 = if self.predelay_idx >= pd_int {
+            self.predelay_idx - pd_int
         } else {
-            self.predelay_idx + pd_len - pd_samples
+            self.predelay_idx + pd_len - pd_int
         };
-        let delayed = self.predelay_buf[read_idx];
+        let idx1 = if idx0 == 0 { pd_len - 1 } else { idx0 - 1 };
+        let d0 = self.predelay_buf[idx0];
+        let d1 = self.predelay_buf[idx1];
+        let delayed = [
+            d0[0] + (d1[0] - d0[0]) * pd_frac,
+            d0[1] + (d1[1] - d0[1]) * pd_frac,
+        ];
         self.predelay_idx += 1;
         if self.predelay_idx >= pd_len {
             self.predelay_idx = 0;
         }
 
-        // 3. Dense 8-comb + 4-allpass tank with RT60 decay & dynamic Room Size
-        let size = params.reverb_room_size.clamp(0.2, 1.0);
+        // 3. Dense 8-comb + 4-allpass tank with RT60 decay & smooth fractional Room Size
+        let size = self.size_sm;
         let decay_sec = params.reverb_decay_sec.clamp(0.2, 8.0);
         let damp1 = params.reverb_damping.clamp(0.0, 1.0) * 0.72;
         let damp2 = 1.0 - damp1;
@@ -711,10 +798,10 @@ impl StereoReverb {
         let mut acc_l = 0.0_f32;
         let mut acc_r = 0.0_f32;
         for i in 0..8 {
-            let d_l = ((self.comb_base_lens[i] as f32) * size).round() as usize;
-            let d_r = d_l + self.spread;
+            let d_l = (self.comb_base_lens[i] as f32) * size;
+            let d_r = d_l + self.spread as f32;
             // RT60 feedback gain: g = 10^(-3 * delay_sec / decay_sec)
-            let delay_sec = (d_l.max(16) as f32) / self.sr;
+            let delay_sec = d_l.max(16.0) / self.sr;
             let fb = 10.0_f32.powf(-3.0 * delay_sec / decay_sec).clamp(0.1, 0.965);
             acc_l += self.combs_l[i].process(in_l, d_l, fb, damp1, damp2);
             acc_r += self.combs_r[i].process(in_r, d_r, fb, damp1, damp2);
@@ -727,15 +814,15 @@ impl StereoReverb {
             wet_r = self.allpass_r[i].process(wet_r);
         }
 
-        // 4. Stereo Separation (SEP: 0.0 = mono reverb, 1.0 = natural, 2.0 = ultra-wide)
-        let sep = params.reverb_stereo_sep.clamp(0.0, 2.0);
+        // 4. Smoothed Stereo Separation (SEP: 0.0 = mono reverb, 1.0 = natural, 2.0 = ultra-wide)
+        let sep = self.sep_sm;
         let mid = 0.5 * (wet_l + wet_r);
         let side = 0.5 * (wet_l - wet_r) * sep;
         let final_wet_l = mid + side;
         let final_wet_r = mid - side;
 
-        // 5. Dry / Wet mix
-        let wet = params.reverb_wet.clamp(0.0, 1.0);
+        // 5. Smoothed Dry / Wet mix
+        let wet = self.wet_sm;
         let dry = 1.0 - wet * 0.45;
         [
             stereo[0] * dry + final_wet_l * wet,
@@ -910,42 +997,65 @@ pub struct StereoExciter {
     dc_prev_y: [f32; 2],
     hf_prev_x: [f32; 2],
     hf_prev_y: [f32; 2],
+    smooth_alpha: f32,
+    sm_init: bool,
+    warmth_sm: f32,
+    air_sm: f32,
 }
 
 impl StereoExciter {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
         Self {
-            sr: sample_rate.max(8_000.0),
-            air_shelf: Biquad::default(),
+            sr,
+            air_shelf: Biquad::new(sr),
             last_air: -1.0,
             dc_prev_x: [0.0; 2],
             dc_prev_y: [0.0; 2],
             hf_prev_x: [0.0; 2],
             hf_prev_y: [0.0; 2],
+            smooth_alpha: crate::dsp::smooth_coeff(0.012, sr),
+            sm_init: false,
+            warmth_sm: 0.0,
+            air_sm: 0.0,
         }
     }
 
     #[inline]
     pub fn process(&mut self, stereo: [f32; 2], enabled: bool, warmth: f32, air: f32) -> [f32; 2] {
-        if !enabled || (warmth <= 0.005 && air <= 0.005) {
+        if !enabled {
             return stereo;
         }
 
-        let warmth = warmth.clamp(0.0, 1.0);
-        let air = air.clamp(0.0, 1.0);
+        let target_w = warmth.clamp(0.0, 1.0);
+        let target_a = air.clamp(0.0, 1.0);
+        if !self.sm_init {
+            self.warmth_sm = target_w;
+            self.air_sm = target_a;
+            self.sm_init = true;
+        } else {
+            self.warmth_sm += (target_w - self.warmth_sm) * self.smooth_alpha;
+            self.air_sm += (target_a - self.air_sm) * self.smooth_alpha;
+        }
 
-        if (air - self.last_air).abs() > 0.005 {
+        let warmth = self.warmth_sm;
+        let air = self.air_sm;
+        if warmth <= 1e-4 && air <= 1e-4 {
+            return stereo;
+        }
+
+        if (target_a - self.last_air).abs() > 0.005 {
             self.air_shelf
-                .set_high_shelf(self.sr, 11_500.0, 0.707, air * 7.5);
-            self.last_air = air;
+                .set_high_shelf(self.sr, 11_500.0, 0.707, target_a * 7.5);
+            self.last_air = target_a;
         }
 
         // 1. Warmth: asymmetric tube/tape soft saturation with DC blocker & gain compensation
         let mut s = stereo;
-        if warmth > 0.005 {
+        if warmth > 1e-4 {
             let drive = 1.0 + warmth * 3.2;
             let norm = 1.0 / drive.tanh();
-            let mix = 0.35 + warmth * 0.65;
+            let mix = (warmth * 2.5).min(1.0) * (0.35 + warmth * 0.65);
             // 20 Hz DC-blocking HPF
             let dt = 1.0 / self.sr;
             let rc_dc = 1.0 / (2.0 * PI * 20.0);
@@ -966,7 +1076,7 @@ impl StereoExciter {
         }
 
         // 2. Air: smooth 11.5 kHz Air Shelf + delicate >6 kHz harmonic sheen
-        if air > 0.005 {
+        if air > 1e-4 {
             let shelved = self.air_shelf.process_stereo(s);
             let dt = 1.0 / self.sr;
             let rc_hf = 1.0 / (2.0 * PI * 6_000.0);
@@ -985,7 +1095,7 @@ impl StereoExciter {
     }
 }
 
-/// Fruity Delay-inspired Stereo / Ping-Pong Echo with click-free delay smoothing & feedback tone LPF.
+/// Fruity Delay-inspired Stereo / Ping-Pong Echo with click-free delay, feedback, & wet smoothing.
 /// Pre-allocated up to 850 ms (zero runtime allocations).
 pub struct StereoEcho {
     sr: f32,
@@ -993,6 +1103,10 @@ pub struct StereoEcho {
     write_idx: usize,
     smooth_delay: f32,
     lpf_state: [f32; 2],
+    smooth_alpha: f32,
+    sm_init: bool,
+    fb_sm: f32,
+    wet_sm: f32,
 }
 
 impl StereoEcho {
@@ -1005,6 +1119,10 @@ impl StereoEcho {
             write_idx: 0,
             smooth_delay: 0.24 * sr,
             lpf_state: [0.0; 2],
+            smooth_alpha: crate::dsp::smooth_coeff(0.012, sr),
+            sm_init: false,
+            fb_sm: 0.35,
+            wet_sm: 0.25,
         }
     }
 
@@ -1017,8 +1135,19 @@ impl StereoEcho {
         let len = self.buf.len();
         let target_delay = (params.echo_time_ms.clamp(40.0, 800.0) * 0.001 * self.sr)
             .clamp(16.0, (len - 4) as f32);
-        // Smooth delay time changes (~25 ms) so turning TIME knob never clicks
-        self.smooth_delay += (target_delay - self.smooth_delay) * 0.0015;
+        let target_fb = params.echo_feedback.clamp(0.0, 0.82);
+        let target_wet = params.echo_wet.clamp(0.0, 0.85);
+        if !self.sm_init {
+            self.smooth_delay = target_delay;
+            self.fb_sm = target_fb;
+            self.wet_sm = target_wet;
+            self.sm_init = true;
+        } else {
+            // Smooth delay time changes (~25 ms) so turning TIME knob never clicks
+            self.smooth_delay += (target_delay - self.smooth_delay) * 0.0015;
+            self.fb_sm += (target_fb - self.fb_sm) * self.smooth_alpha;
+            self.wet_sm += (target_wet - self.wet_sm) * self.smooth_alpha;
+        }
 
         let d_floor = self.smooth_delay.floor() as usize;
         let frac = self.smooth_delay - d_floor as f32;
@@ -1044,7 +1173,7 @@ impl StereoEcho {
             filtered[ch] = self.lpf_state[ch];
         }
 
-        let fb = params.echo_feedback.clamp(0.0, 0.82);
+        let fb = self.fb_sm;
         let (next_l, next_r) = if params.echo_ping_pong {
             // Ping-pong: feed mono-summed input into L, cross-feed L <-> R
             let mono_in = 0.5 * (stereo[0] + stereo[1]);
@@ -1068,7 +1197,7 @@ impl StereoEcho {
             self.write_idx = 0;
         }
 
-        let wet = params.echo_wet.clamp(0.0, 0.85);
+        let wet = self.wet_sm;
         [
             stereo[0] + filtered[0] * wet,
             stereo[1] + filtered[1] * wet,
@@ -1121,13 +1250,32 @@ impl OutputFxChain {
 
     #[inline]
     pub fn process(&mut self, stereo: [f32; 2], params: &DspParams) -> [f32; 2] {
-        let s = self.denoiser.process(
-            stereo,
-            params.denoise_enabled,
-            params.denoise_strength,
-            params.denoise_max_cut_db,
-            params.denoise_learn_seq,
-        );
+        self.process_inner(stereo, params, false)
+    }
+
+    #[inline]
+    pub fn process_skip_denoiser(&mut self, stereo: [f32; 2], params: &DspParams) -> [f32; 2] {
+        self.process_inner(stereo, params, true)
+    }
+
+    #[inline]
+    fn process_inner(
+        &mut self,
+        stereo: [f32; 2],
+        params: &DspParams,
+        skip_denoiser: bool,
+    ) -> [f32; 2] {
+        let s = if skip_denoiser {
+            stereo
+        } else {
+            self.denoiser.process(
+                stereo,
+                params.denoise_enabled,
+                params.denoise_strength,
+                params.denoise_max_cut_db,
+                params.denoise_learn_seq,
+            )
+        };
         let s = self
             .gate
             .process(s, params.gate_enabled, params.gate_threshold_db);

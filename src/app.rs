@@ -1,11 +1,17 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use eframe::egui_wgpu;
 
+use crate::audio::deck::{
+    discover_root_folders, list_subdirectories, reveal_in_file_manager, scan_audio_tracks,
+    DeckPitchMode, DeckPlayMode, TrackEntry, WAVEFORM_COLS_PER_SEC,
+};
 use crate::audio::{AudioBackend, AudioEngine};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, AppTheme};
 use crate::dsp::autotune::{format_midi_note, AutoTuneScale, NOTE_NAMES};
 use crate::dsp::ducking::DuckingMode;
 use crate::dsp::fx::{
@@ -79,16 +85,40 @@ pub struct AmbisonicApp {
     buf_frames_samples: u32,
     last_buf_sample_time: Instant,
     language: Language,
+    theme: AppTheme,
     tray: TrayController,
     hidden_in_tray: bool,
     camera: OrbitCamera,
     dragging_eq_band: Option<usize>,
+    dragging_stage_item: Option<u8>,
+    core_collapsed: [bool; 5],
     fx_collapsed: [bool; 11],
     show_3d: bool,
     show_spectrum: bool,
+    show_deck: bool,
+    obs_black_mode: bool,
+    osc_enabled: bool,
+    osc_port: u16,
+    osc: crate::osc::OscServer,
+    show_settings: bool,
+    deck_roots: Vec<(String, PathBuf)>,
+    deck_expanded_dirs: HashSet<PathBuf>,
+    deck_subdir_cache: HashMap<PathBuf, Vec<PathBuf>>,
+    deck_selected_dir: Option<PathBuf>,
+    deck_tracks: Vec<TrackEntry>,
+    deck_search: String,
+    deck_play_mode: DeckPlayMode,
+    deck_brake_sec: f32,
+    deck_wf_window_sec: f32,
+    deck_queued_next: Option<TrackEntry>,
+    deck_shuffle_next: Option<PathBuf>,
+    deck_rng_state: u64,
     last_show_3d: bool,
-    expanded_width: f32,
-    demo_mode: bool,
+    window_width: f32,
+    window_height: f32,
+    window_maximized: bool,
+    pending_win_w: f32,
+    pending_win_h: f32,
     startup_trimmed: bool,
     start_time: Instant,
     last_frame_time: Instant,
@@ -99,8 +129,17 @@ pub struct AmbisonicApp {
 impl AmbisonicApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self::configure_cjk_fonts(&cc.egui_ctx);
+        // Use a slim solid (non-floating) scrollbar globally so it never covers right-aligned buttons/arrows
+        cc.egui_ctx.style_mut(|style| {
+            let mut scroll = egui::style::ScrollStyle::solid();
+            scroll.bar_width = 7.0;
+            scroll.bar_inner_margin = 4.0;
+            scroll.bar_outer_margin = 2.0;
+            style.spacing.scroll = scroll;
+        });
 
         let cfg = AppConfig::load();
+        cc.egui_ctx.set_theme(cfg.theme.to_egui());
         if cfg.show_3d {
             if let Some(render_state) = cc.wgpu_render_state.as_ref() {
                 Viewport3DResources::ensure_init(render_state);
@@ -112,12 +151,49 @@ impl AmbisonicApp {
             cfg.output_device.as_deref(),
             cfg.monitor_device.as_deref(),
         );
+        if let Some(deck_out_name) = cfg.deck_output_device.as_deref() {
+            if let Some(idx) = audio
+                .output_devices
+                .iter()
+                .position(|d| d.name == deck_out_name)
+            {
+                audio.selected_deck_output = Some(idx);
+            }
+        }
 
         let shared_params = Arc::new(AtomicDspParams::new(&cfg.params));
         let shared_telemetry = Arc::new(AtomicTelemetry::new());
         let now = Instant::now();
         let initial_serialized = cfg.serialize();
         let tray = TrayController::new(cc.egui_ctx.clone(), cfg.language);
+        let deck_roots = discover_root_folders();
+        let deck_selected_dir = cfg
+            .deck_last_folder
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| deck_roots.first().map(|(_, p)| p.clone()));
+        let deck_tracks = deck_selected_dir
+            .as_deref()
+            .map(scan_audio_tracks)
+            .unwrap_or_default();
+
+        // Restore saved expanded folders & auto-expand ancestors of the last opened folder
+        let mut deck_expanded_dirs: HashSet<PathBuf> = cfg
+            .deck_expanded_dirs
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .collect();
+        if let Some(sel) = deck_selected_dir.as_deref() {
+            let mut cur = sel.parent();
+            while let Some(anc) = cur {
+                if anc.is_dir() {
+                    deck_expanded_dirs.insert(anc.to_path_buf());
+                }
+                cur = anc.parent();
+            }
+        }
 
         Self {
             audio,
@@ -135,16 +211,43 @@ impl AmbisonicApp {
             buf_frames_samples: 0,
             last_buf_sample_time: now,
             language: cfg.language,
+            theme: cfg.theme,
             tray,
             hidden_in_tray: false,
             camera: cfg.camera,
             dragging_eq_band: None,
-            fx_collapsed: [false; 11],
+            dragging_stage_item: None,
+            core_collapsed: cfg.core_collapsed,
+            fx_collapsed: cfg.fx_collapsed,
             show_3d: cfg.show_3d,
             show_spectrum: cfg.show_spectrum,
-            last_show_3d: true,
-            expanded_width: 1180.0,
-            demo_mode: false,
+            show_deck: cfg.show_deck,
+            obs_black_mode: cfg.obs_black_mode,
+            osc_enabled: cfg.osc_enabled,
+            osc_port: cfg.osc_port,
+            osc: crate::osc::OscServer::new(),
+            show_settings: false,
+            deck_roots,
+            deck_expanded_dirs,
+            deck_subdir_cache: HashMap::new(),
+            deck_selected_dir,
+            deck_tracks,
+            deck_search: String::new(),
+            deck_play_mode: cfg.deck_play_mode,
+            deck_brake_sec: cfg.deck_brake_sec,
+            deck_wf_window_sec: 10.0,
+            deck_queued_next: None,
+            deck_shuffle_next: None,
+            deck_rng_state: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64 | 1)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15),
+            last_show_3d: cfg.show_3d,
+            window_width: cfg.window_width,
+            window_height: cfg.window_height,
+            window_maximized: cfg.window_maximized,
+            pending_win_w: cfg.window_width,
+            pending_win_h: cfg.window_height,
             startup_trimmed: false,
             start_time: now,
             last_frame_time: now,
@@ -173,15 +276,43 @@ impl AmbisonicApp {
             None => Some(String::new()),
         };
 
-        AppConfig {
-            language: self.language,
-            backend: self.audio.backend,
-            input_device,
-            output_device,
-            monitor_device,
+            let deck_output_device = self
+                .audio
+                .selected_deck_output
+                .and_then(|i| self.audio.output_devices.get(i))
+                .map(|d| d.name.clone());
+
+            AppConfig {
+                language: self.language,
+                theme: self.theme,
+                backend: self.audio.backend,
+                input_device,
+                output_device,
+                monitor_device,
+                deck_output_device,
             params: self.params.clone(),
             show_3d: self.show_3d,
             show_spectrum: self.show_spectrum,
+            show_deck: self.show_deck,
+            obs_black_mode: self.obs_black_mode,
+            osc_enabled: self.osc_enabled,
+            osc_port: self.osc_port,
+            deck_play_mode: self.deck_play_mode,
+            deck_brake_sec: self.deck_brake_sec,
+            deck_last_folder: self
+                .deck_selected_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            deck_expanded_dirs: self
+                .deck_expanded_dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            window_width: self.window_width,
+            window_height: self.window_height,
+            window_maximized: self.window_maximized,
+            core_collapsed: self.core_collapsed,
+            fx_collapsed: self.fx_collapsed,
             camera: self.camera,
         }
     }
@@ -227,21 +358,43 @@ impl AmbisonicApp {
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let candidates: &[&str] = &[];
 
-        let Some(font_bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
-            return;
-        };
-
         let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert(
-            "cjk_fallback".to_owned(),
-            Arc::new(egui::FontData::from_owned(font_bytes)),
-        );
-
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.push("cjk_fallback".to_owned());
+        if let Some(font_bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+            fonts.font_data.insert(
+                "cjk_fallback".to_owned(),
+                Arc::new(egui::FontData::from_owned(font_bytes)),
+            );
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.push("cjk_fallback".to_owned());
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push("cjk_fallback".to_owned());
+            }
         }
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            family.push("cjk_fallback".to_owned());
+
+        // Extra symbol / math-alphanumeric / Hangul fallbacks for styled Unicode titles
+        // (e.g. Bilibili "𝐇𝐢-𝐑𝐞𝐬" math-bold letters, music symbols, Korean/special song tags).
+        #[cfg(target_os = "windows")]
+        let extra_fallbacks: &[(&str, &str)] = &[
+            ("win_symbol_fallback", r"C:\Windows\Fonts\seguisym.ttf"),
+            ("win_math_fallback", r"C:\Windows\Fonts\cambria.ttc"),
+            ("win_hangul_fallback", r"C:\Windows\Fonts\malgun.ttf"),
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let extra_fallbacks: &[(&str, &str)] = &[];
+
+        for &(name, path) in extra_fallbacks {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    family.push(name.to_owned());
+                }
+                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                    family.push(name.to_owned());
+                }
+            }
         }
 
         ctx.set_fonts(fonts);
@@ -263,12 +416,28 @@ impl AmbisonicApp {
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
-        // Dark FabFilter Pro-Q style canvas
-        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(16, 19, 26));
+        // Dark studio canvas in Dark Mode; FL Studio soft slate-gray in Light Mode
+        let dark = ui.visuals().dark_mode;
+        painter.rect_filled(
+            rect,
+            6.0,
+            if dark {
+                egui::Color32::from_rgb(16, 19, 26)
+            } else {
+                egui::Color32::from_rgb(56, 63, 74)
+            },
+        );
         painter.rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(48)),
+            egui::Stroke::new(
+                1.0_f32,
+                if dark {
+                    egui::Color32::from_gray(48)
+                } else {
+                    egui::Color32::from_rgb(145, 154, 168)
+                },
+            ),
             egui::StrokeKind::Inside,
         );
 
@@ -364,7 +533,7 @@ impl AmbisonicApp {
         ];
 
         // FabFilter Pro-Q style live real-time spectrum silhouette behind the EQ curve
-        if self.audio.is_running || self.demo_mode {
+        if self.audio.is_running {
             let mut spec_pts = Vec::with_capacity(SPECTRUM_BANDS);
             let mut spec_mesh = egui::Mesh::default();
             let top_col = egui::Color32::from_rgba_unmultiplied(70, 195, 235, 50);
@@ -620,6 +789,1139 @@ impl AmbisonicApp {
         }
     }
 
+    fn format_mm_ss(sec: f32) -> String {
+        let s = sec.max(0.0).round() as u64;
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+
+    fn format_file_size(bytes: u64) -> String {
+        if bytes >= 1_048_576 {
+            format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+        } else {
+            format!("{} KB", bytes / 1024)
+        }
+    }
+
+    fn deck_select_folder(&mut self, dir: PathBuf) {
+        self.deck_tracks = scan_audio_tracks(&dir);
+        self.deck_selected_dir = Some(dir);
+        self.deck_shuffle_next = None;
+        self.deck_ensure_shuffle_next();
+    }
+
+    fn deck_next_rand(&mut self) -> u64 {
+        let mut x = self.deck_rng_state;
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.deck_rng_state = x;
+        x
+    }
+
+    fn deck_ensure_shuffle_next(&mut self) {
+        if self.deck_play_mode != DeckPlayMode::Shuffle || self.deck_tracks.is_empty() {
+            return;
+        }
+        let cur_path = self.audio.deck.current_path();
+        let valid = self.deck_shuffle_next.as_deref().is_some_and(|p| {
+            self.deck_tracks.iter().any(|t| t.path == p)
+                && (self.deck_tracks.len() <= 1 || cur_path.as_deref() != Some(p))
+        });
+        if valid {
+            return;
+        }
+        let len = self.deck_tracks.len();
+        if len == 1 {
+            self.deck_shuffle_next = Some(self.deck_tracks[0].path.clone());
+            return;
+        }
+        for _ in 0..8 {
+            let idx = (self.deck_next_rand() as usize) % len;
+            let cand = &self.deck_tracks[idx].path;
+            if cur_path.as_deref() != Some(cand.as_path()) {
+                self.deck_shuffle_next = Some(cand.clone());
+                return;
+            }
+        }
+        self.deck_shuffle_next = Some(self.deck_tracks[0].path.clone());
+    }
+
+    /// Preview the upcoming track for `"Up Next: Artist - Title"` display.
+    /// Returns `(display_label, is_manually_queued)`.
+    fn deck_peek_next_display(&self) -> Option<(String, bool)> {
+        if let Some(q) = &self.deck_queued_next {
+            return Some((q.display_artist_title(), true));
+        }
+        if self.deck_tracks.is_empty() {
+            return None;
+        }
+        let cur_path = self.audio.deck.current_path();
+        let cur_idx = cur_path
+            .as_deref()
+            .and_then(|cp| self.deck_tracks.iter().position(|t| t.path == cp));
+
+        let next_entry = match self.deck_play_mode {
+            DeckPlayMode::Single => None,
+            DeckPlayMode::RepeatOne => cur_idx.and_then(|i| self.deck_tracks.get(i)),
+            DeckPlayMode::Sequential => match cur_idx {
+                Some(i) => self.deck_tracks.get(i + 1),
+                None => self.deck_tracks.first(),
+            },
+            DeckPlayMode::RepeatList => {
+                let idx = cur_idx.map(|i| (i + 1) % self.deck_tracks.len()).unwrap_or(0);
+                self.deck_tracks.get(idx)
+            }
+            DeckPlayMode::Shuffle => self
+                .deck_shuffle_next
+                .as_deref()
+                .and_then(|p| self.deck_tracks.iter().find(|t| t.path == p)),
+        };
+        next_entry.map(|t| (t.display_artist_title(), false))
+    }
+
+    fn deck_advance_on_end(&mut self) {
+        if let Some(queued) = self.deck_queued_next.take() {
+            self.audio.deck.load_and_play(queued.path);
+            self.deck_shuffle_next = None;
+            self.deck_ensure_shuffle_next();
+            return;
+        }
+        if self.deck_tracks.is_empty() {
+            return;
+        }
+        let cur_path = self.audio.deck.current_path();
+        let cur_idx = cur_path
+            .as_deref()
+            .and_then(|cp| self.deck_tracks.iter().position(|t| t.path == cp))
+            .unwrap_or(0);
+
+        let next_path = match self.deck_play_mode {
+            DeckPlayMode::Single | DeckPlayMode::RepeatOne => None,
+            DeckPlayMode::Sequential => self.deck_tracks.get(cur_idx + 1).map(|t| t.path.clone()),
+            DeckPlayMode::RepeatList => {
+                let idx = (cur_idx + 1) % self.deck_tracks.len();
+                Some(self.deck_tracks[idx].path.clone())
+            }
+            DeckPlayMode::Shuffle => {
+                self.deck_ensure_shuffle_next();
+                self.deck_shuffle_next.take()
+            }
+        };
+
+        if let Some(p) = next_path {
+            self.audio.deck.load_and_play(p);
+            self.deck_ensure_shuffle_next();
+        }
+    }
+
+    fn deck_step_track(&mut self, delta: isize, auto_play: bool) {
+        if delta > 0 {
+            if let Some(queued) = self.deck_queued_next.take() {
+                if auto_play {
+                    self.audio.deck.load_and_play(queued.path);
+                } else {
+                    self.audio.deck.load_paused(queued.path);
+                }
+                self.deck_shuffle_next = None;
+                self.deck_ensure_shuffle_next();
+                return;
+            }
+        }
+        if self.deck_tracks.is_empty() {
+            return;
+        }
+        let next_path = if delta > 0 && self.deck_play_mode == DeckPlayMode::Shuffle {
+            self.deck_ensure_shuffle_next();
+            self.deck_shuffle_next
+                .take()
+                .unwrap_or_else(|| self.deck_tracks[0].path.clone())
+        } else {
+            let cur_path = self.audio.deck.current_path();
+            let cur_idx = cur_path
+                .as_deref()
+                .and_then(|cp| self.deck_tracks.iter().position(|t| t.path == cp))
+                .unwrap_or(0);
+            let len = self.deck_tracks.len() as isize;
+            let next_idx = (cur_idx as isize + delta).rem_euclid(len) as usize;
+            self.deck_tracks[next_idx].path.clone()
+        };
+        if auto_play {
+            self.audio.deck.load_and_play(next_path);
+        } else {
+            self.audio.deck.load_paused(next_path);
+        }
+        self.deck_ensure_shuffle_next();
+    }
+
+    /// VirtualDJ-style 3-band RGB scrolling waveform (centered playhead) + full-track overview seek bar.
+    fn draw_deck_waveform(&mut self, ui: &mut egui::Ui) {
+        let s = self.language.strings();
+        let width = ui.available_width().max(240.0);
+        let pos_sec = self.audio.deck.position_sec();
+        let wf_opt = self.audio.deck.waveform();
+        let dur_sec = wf_opt
+            .as_ref()
+            .map(|w| w.duration_sec)
+            .unwrap_or_else(|| self.audio.deck.duration_sec())
+            .max(0.1);
+
+        // 1. Zoomed scrolling RGB waveform (mouse-wheel zoomable, centered on playhead)
+        let scroll_h = 52.0;
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(width, scroll_h), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let dark = ui.visuals().dark_mode;
+        let obs_blk = self.obs_black_mode;
+        painter.rect_filled(
+            rect,
+            if obs_blk { 0.0 } else { 4.0 },
+            if obs_blk {
+                egui::Color32::BLACK
+            } else if dark {
+                egui::Color32::from_rgb(10, 12, 16)
+            } else {
+                egui::Color32::from_rgb(54, 61, 72)
+            },
+        );
+        if !obs_blk {
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(
+                    1.0_f32,
+                    if dark {
+                        egui::Color32::from_gray(42)
+                    } else {
+                        egui::Color32::from_rgb(145, 154, 168)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // Mouse-wheel zoom over the scrolling waveform (1.5 s .. 30.0 s); double-click resets to 10.0 s
+        if resp.double_clicked() {
+            self.deck_wf_window_sec = 10.0;
+        }
+        if resp.hovered() {
+            let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll_y.abs() > 0.01 {
+                let factor = if scroll_y > 0.0 { 0.86 } else { 1.0 / 0.86 };
+                self.deck_wf_window_sec = (self.deck_wf_window_sec * factor).clamp(1.5, 30.0);
+                ui.ctx().request_repaint();
+            }
+        }
+        let window_sec = self.deck_wf_window_sec.clamp(1.5, 30.0);
+        if resp.dragged() && dur_sec > 0.1 {
+            let delta_sec = -(resp.drag_delta().x / rect.width().max(1.0)) * window_sec;
+            let new_frac = ((pos_sec + delta_sec) / dur_sec).clamp(0.0, 0.999);
+            self.audio.deck.seek_fraction(new_frac);
+        }
+
+        let mid_y = rect.center().y;
+        let half_h = (rect.height() * 0.46).max(6.0);
+        let cx = rect.center().x;
+
+        if let Some(wf) = wf_opt.as_ref() {
+            if !wf.cols.is_empty() {
+                let start_sec = pos_sec - window_sec * 0.5;
+                let inner_w = (rect.width() - 4.0).max(4.0);
+                let n_pts = (inner_w.ceil() as usize).clamp(2, 2048);
+                let cols_len = wf.cols.len();
+                let sec_per_px = window_sec / (n_pts - 1) as f32;
+
+                // Single GPU triangle-strip Mesh with linear interpolation (zoomed in)
+                // and peak/color pooling (zoomed out) -> silky-smooth, zero stair-stepping!
+                let mut mesh = egui::Mesh::default();
+                let mut top_outline = Vec::with_capacity(n_pts);
+                let mut bot_outline = Vec::with_capacity(n_pts);
+                let mut prev_valid = false;
+
+                for i in 0..n_pts {
+                    let frac_x = i as f32 / (n_pts - 1) as f32;
+                    let x = rect.left() + 2.0 + frac_x * inner_w;
+                    let t = start_sec + frac_x * window_sec;
+                    if t < 0.0 || t > wf.duration_sec {
+                        prev_valid = false;
+                        continue;
+                    }
+
+                    let col_f = t * WAVEFORM_COLS_PER_SEC;
+                    let span_cols = sec_per_px * WAVEFORM_COLS_PER_SEC;
+                    let (peak_norm, r, g, b) = if span_cols <= 1.2 {
+                        // Zoomed in: smooth linear interpolation between adjacent 10 ms columns
+                        let idx0 = (col_f.floor() as usize).min(cols_len - 1);
+                        let idx1 = (idx0 + 1).min(cols_len - 1);
+                        let f = (col_f - idx0 as f32).clamp(0.0, 1.0);
+                        let c0 = wf.cols[idx0];
+                        let c1 = wf.cols[idx1];
+                        let p = (c0.peak as f32 + (c1.peak as f32 - c0.peak as f32) * f) / 255.0;
+                        let cr = c0.r as f32 + (c1.r as f32 - c0.r as f32) * f;
+                        let cg = c0.g as f32 + (c1.g as f32 - c0.g as f32) * f;
+                        let cb = c0.b as f32 + (c1.b as f32 - c0.b as f32) * f;
+                        (p, cr as u8, cg as u8, cb as u8)
+                    } else {
+                        // Zoomed out: pool max peak & average RGB across the pixel's time span
+                        let half_span = span_cols * 0.5;
+                        let lo = ((col_f - half_span).floor().max(0.0) as usize).min(cols_len - 1);
+                        let hi = ((col_f + half_span).ceil().max(0.0) as usize).min(cols_len - 1);
+                        let mut max_p = 0u8;
+                        let mut sum_r = 0u32;
+                        let mut sum_g = 0u32;
+                        let mut sum_b = 0u32;
+                        let mut cnt = 0u32;
+                        for c in &wf.cols[lo..=hi] {
+                            if c.peak > max_p {
+                                max_p = c.peak;
+                            }
+                            sum_r += c.r as u32;
+                            sum_g += c.g as u32;
+                            sum_b += c.b as u32;
+                            cnt += 1;
+                        }
+                        let cnt = cnt.max(1);
+                        (
+                            max_p as f32 / 255.0,
+                            (sum_r / cnt) as u8,
+                            (sum_g / cnt) as u8,
+                            (sum_b / cnt) as u8,
+                        )
+                    };
+
+                    let amp = (peak_norm * half_h).max(0.6);
+                    let alpha = if x < cx { 175 } else { 245 };
+                    let color = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
+                    let top_p = egui::pos2(x, mid_y - amp);
+                    let bot_p = egui::pos2(x, mid_y + amp);
+                    top_outline.push(top_p);
+                    bot_outline.push(bot_p);
+
+                    let v_base = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(top_p, color);
+                    mesh.colored_vertex(bot_p, color);
+                    if prev_valid && v_base >= 2 {
+                        mesh.add_triangle(v_base - 2, v_base - 1, v_base);
+                        mesh.add_triangle(v_base - 1, v_base + 1, v_base);
+                    }
+                    prev_valid = true;
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                if top_outline.len() >= 2 {
+                    let edge_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 38);
+                    painter.add(egui::Shape::line(top_outline, egui::Stroke::new(0.8_f32, edge_col)));
+                    painter.add(egui::Shape::line(bot_outline, egui::Stroke::new(0.8_f32, edge_col)));
+                }
+
+                // 1-second ruler ticks & zoom badge (hidden in OBS Pure-Black mode for clean keying)
+                if !obs_blk {
+                    let first_tick = start_sec.floor().max(0.0) as i32;
+                    let last_tick = (start_sec + window_sec).ceil().min(wf.duration_sec) as i32;
+                    for sec in first_tick..=last_tick {
+                        let frac = (sec as f32 - start_sec) / window_sec;
+                        let tx = rect.left() + 2.0 + frac * (rect.width() - 4.0);
+                        let tick_h = if sec % 4 == 0 { 6.0 } else { 3.0 };
+                        let tick_col = if sec % 4 == 0 {
+                            egui::Color32::from_rgb(70, 195, 235)
+                        } else {
+                            egui::Color32::from_gray(85)
+                        };
+                        painter.line_segment(
+                            [
+                                egui::pos2(tx, rect.top() + 1.0),
+                                egui::pos2(tx, rect.top() + 1.0 + tick_h),
+                            ],
+                            egui::Stroke::new(1.5_f32, tick_col),
+                        );
+                        painter.line_segment(
+                            [
+                                egui::pos2(tx, rect.bottom() - 1.0 - tick_h),
+                                egui::pos2(tx, rect.bottom() - 1.0),
+                            ],
+                            egui::Stroke::new(1.5_f32, tick_col),
+                        );
+                    }
+
+                    // Subtle zoom window badge in top-right corner
+                    painter.text(
+                        egui::pos2(rect.right() - 5.0, rect.top() + 3.0),
+                        egui::Align2::RIGHT_TOP,
+                        format!("{:.1}s", window_sec),
+                        egui::FontId::monospace(9.0),
+                        egui::Color32::from_rgba_unmultiplied(200, 215, 235, 130),
+                    );
+                }
+            }
+        } else {
+            let msg = if self.audio.deck.current_path().is_some() {
+                s.deck_scanning_wf
+            } else {
+                s.deck_no_track
+            };
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                msg,
+                egui::FontId::proportional(11.5),
+                egui::Color32::from_gray(125),
+            );
+        }
+
+        // Center VirtualDJ white playhead needle + triangle caret
+        painter.line_segment(
+            [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
+            egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(245, 248, 255)),
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(cx - 4.5, rect.bottom()),
+                egui::pos2(cx + 4.5, rect.bottom()),
+                egui::pos2(cx, rect.bottom() - 6.0),
+            ],
+            egui::Color32::from_rgb(245, 248, 255),
+            egui::Stroke::NONE,
+        ));
+
+        ui.add_space(2.0);
+
+        // 2. Full-track RGB overview seek bar
+        let ov_h = 15.0;
+        let (ov_rect, ov_resp) =
+            ui.allocate_exact_size(egui::vec2(width, ov_h), egui::Sense::click_and_drag());
+        let ov_painter = ui.painter_at(ov_rect);
+        ov_painter.rect_filled(
+            ov_rect,
+            if obs_blk { 0.0 } else { 3.0 },
+            if obs_blk {
+                egui::Color32::BLACK
+            } else if dark {
+                egui::Color32::from_rgb(14, 17, 22)
+            } else {
+                egui::Color32::from_rgb(60, 67, 79)
+            },
+        );
+        if !obs_blk {
+            ov_painter.rect_stroke(
+                ov_rect,
+                3.0,
+                egui::Stroke::new(
+                    1.0_f32,
+                    if dark {
+                        egui::Color32::from_gray(38)
+                    } else {
+                        egui::Color32::from_rgb(145, 154, 168)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        if (ov_resp.clicked() || ov_resp.dragged()) && dur_sec > 0.1 {
+            if let Some(p) = ov_resp.interact_pointer_pos() {
+                let frac = ((p.x - ov_rect.left()) / ov_rect.width().max(1.0)).clamp(0.0, 0.999);
+                self.audio.deck.seek_fraction(frac);
+            }
+        }
+
+        if let Some(wf) = wf_opt.as_ref() {
+            if !wf.cols.is_empty() {
+                let bins = ((ov_rect.width() - 2.0) / 2.0).floor().max(1.0) as usize;
+                let cols_len = wf.cols.len();
+                let ov_mid = ov_rect.center().y;
+                let ov_half = (ov_rect.height() * 0.44).max(2.0);
+                for i in 0..bins {
+                    let c_idx = (i * cols_len / bins).min(cols_len - 1);
+                    let c = wf.cols[c_idx];
+                    let amp = (c.peak as f32 / 255.0) * ov_half;
+                    let x = ov_rect.left() + 1.0 + i as f32 * 2.0;
+                    ov_painter.line_segment(
+                        [egui::pos2(x, ov_mid - amp), egui::pos2(x, ov_mid + amp)],
+                        egui::Stroke::new(
+                            1.6_f32,
+                            egui::Color32::from_rgba_unmultiplied(c.r, c.g, c.b, 195),
+                        ),
+                    );
+                }
+            }
+        }
+
+        let play_frac = (pos_sec / dur_sec).clamp(0.0, 1.0);
+        let px = ov_rect.left() + play_frac * ov_rect.width();
+        ov_painter.line_segment(
+            [egui::pos2(px, ov_rect.top()), egui::pos2(px, ov_rect.bottom())],
+            egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+        );
+    }
+
+    fn draw_folder_tree_node(&mut self, ui: &mut egui::Ui, label: &str, path: &Path, depth: usize) {
+        if depth > 6 {
+            return;
+        }
+        let path_buf = path.to_path_buf();
+        let expanded = self.deck_expanded_dirs.contains(&path_buf);
+        let is_selected = self.deck_selected_dir.as_deref() == Some(path);
+
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 10.0);
+            let toggle_txt = if expanded { "-" } else { "+" };
+            if ui
+                .add(egui::Button::new(egui::RichText::new(toggle_txt).monospace().size(10.0)).frame(false))
+                .clicked()
+            {
+                if expanded {
+                    self.deck_expanded_dirs.remove(&path_buf);
+                } else {
+                    self.deck_expanded_dirs.insert(path_buf.clone());
+                    self.deck_subdir_cache
+                        .entry(path_buf.clone())
+                        .or_insert_with(|| list_subdirectories(&path_buf));
+                }
+            }
+            let dark = ui.visuals().dark_mode;
+            let text_col = if is_selected {
+                if dark {
+                    egui::Color32::from_rgb(75, 225, 240)
+                } else {
+                    egui::Color32::from_rgb(12, 105, 185)
+                }
+            } else if dark {
+                egui::Color32::from_gray(205)
+            } else {
+                egui::Color32::from_gray(36)
+            };
+            let btn = egui::SelectableLabel::new(
+                is_selected,
+                egui::RichText::new(label).size(11.5).color(text_col),
+            );
+            if ui.add(btn).clicked() {
+                self.deck_select_folder(path_buf.clone());
+            }
+        });
+
+        if expanded {
+            let children = self
+                .deck_subdir_cache
+                .entry(path_buf)
+                .or_insert_with(|| list_subdirectories(path))
+                .clone();
+            for child in children {
+                let name = child
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.draw_folder_tree_node(ui, &name, &child, depth + 1);
+            }
+        }
+    }
+
+    /// Sleek bottom VirtualDJ Deck strip: Left (RGB waveform + transport) | Right (VOL & PITCH FL knobs + mode/monitor).
+    fn draw_deck_waveform_bar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+        let s = lang.strings();
+        let playing = self.audio.deck.is_playing();
+        let cur_title = self.audio.deck.current_title();
+        let pos_sec = self.audio.deck.position_sec();
+        let dur_sec = self.audio.deck.duration_sec();
+
+        let total_w = ui.available_width();
+        let right_w = 258.0_f32;
+        let left_w = (total_w - right_w - 22.0).max(200.0);
+
+        ui.horizontal_top(|ui| {
+            // Left: Full RGB 3-Band Scrolling Waveform + Overview Seek Bar + Transport Row
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 92.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(left_w);
+                    self.draw_deck_waveform(ui);
+                    ui.add_space(4.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("|<").clicked() {
+                            self.deck_step_track(-1, playing);
+                        }
+                        if ui.small_button(if playing { "||" } else { ">" }).clicked() {
+                            if self.audio.deck.current_path().is_none() {
+                                if let Some(first) = self.deck_tracks.first() {
+                                    let p = first.path.clone();
+                                    self.audio.deck.load_and_play(p);
+                                }
+                            } else {
+                                self.audio.deck.toggle_play_pause();
+                            }
+                        }
+                        if ui.small_button("[]").clicked() {
+                            self.audio.deck.stop();
+                        }
+                        let braking = self.audio.deck.is_braking();
+                        let has_track = self.audio.deck.current_path().is_some();
+                        let brake_label = if playing {
+                            s.deck_btn_brake
+                        } else {
+                            s.deck_btn_spinup
+                        };
+                        let brake_col = if braking {
+                            egui::Color32::from_rgb(255, 165, 75)
+                        } else if !playing && has_track {
+                            egui::Color32::from_rgb(100, 225, 245)
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let brake_btn =
+                            egui::Button::new(egui::RichText::new(brake_label).size(11.0).color(brake_col))
+                                .small();
+                        if ui
+                            .add_enabled(has_track && !braking, brake_btn)
+                            .on_hover_text(s.deck_btn_brake_tip)
+                            .clicked()
+                        {
+                            if playing {
+                                self.audio.deck.trigger_vinyl_brake(self.deck_brake_sec);
+                            } else {
+                                self.audio.deck.trigger_vinyl_spin_up(self.deck_brake_sec);
+                            }
+                        }
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = 54.0;
+                            ui.add(
+                                egui::Slider::new(&mut self.deck_brake_sec, 0.2..=4.0)
+                                    .suffix("s")
+                                    .fixed_decimals(1),
+                            )
+                            .on_hover_text(s.deck_brake_sec_tip);
+                        });
+                        if ui.small_button(">|").clicked() {
+                            self.deck_step_track(1, playing);
+                        }
+                        let prev_mode = self.deck_play_mode;
+                        egui::ComboBox::from_id_salt("deck_play_mode_cb")
+                            .selected_text(lang.deck_play_mode_label(self.deck_play_mode))
+                            .width(78.0)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for m in DeckPlayMode::ALL {
+                                    ui.selectable_value(
+                                        &mut self.deck_play_mode,
+                                        m,
+                                        lang.deck_play_mode_label(m),
+                                    );
+                                }
+                            });
+                        if self.deck_play_mode != prev_mode {
+                            self.deck_shuffle_next = None;
+                            self.deck_ensure_shuffle_next();
+                        }
+
+                        ui.separator();
+                        let title_disp = if cur_title.is_empty() {
+                            "--".to_string()
+                        } else if cur_title.chars().count() > 26 {
+                            let mut t: String = cur_title.chars().take(25).collect();
+                            t.push('…');
+                            t
+                        } else {
+                            cur_title
+                        };
+                        let dark = ui.visuals().dark_mode;
+                        ui.label(
+                            egui::RichText::new(title_disp)
+                                .strong()
+                                .size(11.5)
+                                .color(if dark {
+                                    egui::Color32::from_rgb(90, 230, 245)
+                                } else {
+                                    egui::Color32::from_rgb(12, 105, 185)
+                                }),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} / {}",
+                                Self::format_mm_ss(pos_sec),
+                                Self::format_mm_ss(dur_sec)
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(if dark {
+                                egui::Color32::from_gray(175)
+                            } else {
+                                egui::Color32::from_gray(70)
+                            }),
+                        );
+
+                        if let Some((next_label, is_manual)) = self.deck_peek_next_display() {
+                            let next_short = if next_label.chars().count() > 30 {
+                                let mut t: String = next_label.chars().take(29).collect();
+                                t.push('…');
+                                t
+                            } else {
+                                next_label
+                            };
+                            let col = if is_manual {
+                                if dark {
+                                    egui::Color32::from_rgb(255, 205, 85)
+                                } else {
+                                    egui::Color32::from_rgb(190, 100, 10)
+                                }
+                            } else if dark {
+                                egui::Color32::from_gray(155)
+                            } else {
+                                egui::Color32::from_gray(85)
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("{}: {}", s.deck_next_up, next_short))
+                                    .size(11.0)
+                                    .color(col),
+                            );
+                            if is_manual && ui.small_button("x").clicked() {
+                                self.deck_queued_next = None;
+                            }
+                        }
+
+                        if !self.audio.is_running {
+                            ui.label(
+                                egui::RichText::new(s.deck_need_start_hint)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(245, 195, 80)),
+                            );
+                        } else {
+                            let err = self.audio.deck.status_text();
+                            if !err.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(245, 110, 100)),
+                                );
+                            }
+                        }
+                    });
+                },
+            );
+
+            // Fixed-height vertical divider (avoid ui.separator() inside TopBottomPanel, which stretches to full window height)
+            let (sep_rect, _) =
+                ui.allocate_exact_size(egui::vec2(6.0, 86.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    egui::pos2(sep_rect.center().x, sep_rect.top() + 2.0),
+                    egui::pos2(sep_rect.center().x, sep_rect.bottom() - 2.0),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(52)),
+            );
+
+            // Right: Dedicated FL Studio-style VOL & PITCH rotary knobs + Mode/Monitor + Deck Output Device selector
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, 96.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(54.0, 68.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                let vol_txt = if self.params.deck_gain_db <= -59.9 {
+                                    "-∞ dB".to_string()
+                                } else {
+                                    format!("{:+.1}dB", self.params.deck_gain_db)
+                                };
+                                Self::draw_fl_knob(
+                                    ui,
+                                    "VOL",
+                                    s.sld_app_gain,
+                                    &mut self.params.deck_gain_db,
+                                    -60.0,
+                                    6.0,
+                                    -6.0,
+                                    false,
+                                    false,
+                                    32.0,
+                                    egui::Color32::from_rgb(95, 220, 155),
+                                    vol_txt,
+                                );
+                            },
+                        );
+
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(54.0, 68.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                let pitch_txt = format!("{:+.1}st", self.params.deck_pitch_semi);
+                                Self::draw_fl_knob(
+                                    ui,
+                                    "PITCH",
+                                    s.sld_app_pitch,
+                                    &mut self.params.deck_pitch_semi,
+                                    -12.0,
+                                    12.0,
+                                    0.0,
+                                    false,
+                                    true,
+                                    32.0,
+                                    egui::Color32::from_rgb(195, 130, 255),
+                                    pitch_txt,
+                                );
+                            },
+                        );
+
+                        ui.add_space(2.0);
+
+                        ui.vertical(|ui| {
+                            ui.add_space(8.0);
+                            egui::ComboBox::from_id_salt("deck_pitch_mode_cb")
+                                .selected_text(lang.deck_pitch_mode_label(self.params.deck_pitch_mode))
+                                .width(124.0)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    for m in DeckPitchMode::ALL {
+                                        ui.selectable_value(
+                                            &mut self.params.deck_pitch_mode,
+                                            m,
+                                            lang.deck_pitch_mode_label(m),
+                                        );
+                                    }
+                                });
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut self.params.deck_route_to_monitor, s.deck_to_monitor);
+                        });
+                    });
+
+                    // Dedicated Local Music Deck Output Device selector (placed right below the knobs)
+                    let cur_deck_out = self
+                        .audio
+                        .selected_deck_output
+                        .and_then(|i| self.audio.output_devices.get(i))
+                        .map(|d| format!("{} ({}ch)", d.name, d.max_channels))
+                        .unwrap_or_else(|| s.deck_out_follow_monitor.to_string());
+
+                    ui.add_enabled_ui(!self.audio.is_running, |ui| {
+                        egui::ComboBox::from_id_salt("deck_output_dev_cb")
+                            .selected_text(cur_deck_out)
+                            .width((right_w - 8.0).max(160.0))
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.audio.selected_deck_output,
+                                    None,
+                                    s.deck_out_follow_monitor,
+                                );
+                                for (idx, dev) in self.audio.output_devices.iter().enumerate() {
+                                    let label = format!("{} ({}ch)", dev.name, dev.max_channels);
+                                    ui.selectable_value(
+                                        &mut self.audio.selected_deck_output,
+                                        Some(idx),
+                                        label,
+                                    );
+                                }
+                            });
+                    });
+                },
+            );
+        });
+    }
+
+    /// Vertical left-side VirtualDJ Music Library column: Top Folder Tree + Bottom Searchable Track List.
+    fn draw_deck_library_panel(&mut self, ui: &mut egui::Ui) {
+        let s = self.language.strings();
+        let playing = self.audio.deck.is_playing();
+        let total_h = ui.available_height().max(260.0);
+        let folder_h = (total_h * 0.36).clamp(120.0, 260.0);
+
+        let dark = ui.visuals().dark_mode;
+        let folder_bg = if dark {
+            egui::Color32::from_rgb(14, 16, 20)
+        } else {
+            egui::Color32::from_rgb(244, 246, 250)
+        };
+        let list_bg = if dark {
+            egui::Color32::from_rgb(16, 18, 23)
+        } else {
+            egui::Color32::from_rgb(248, 250, 253)
+        };
+
+        // Top: Expandable Folder Tree (strictly vertical rows)
+        egui::Frame::group(ui.style())
+            .fill(folder_bg)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_height(folder_h);
+                egui::ScrollArea::both()
+                    .id_salt("deck_folder_tree_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            let roots = self.deck_roots.clone();
+                            for (label, path) in roots {
+                                self.draw_folder_tree_node(ui, &label, &path, 0);
+                            }
+                        });
+                    });
+            });
+
+        ui.add_space(4.0);
+
+        // Bottom: Search Bar + Virtualized Track Table
+        let remaining_h = (ui.available_height() - 4.0).max(120.0);
+        egui::Frame::group(ui.style())
+            .fill(list_bg)
+            .show(ui, |ui| {
+                let inner_w = ui.available_width().max(160.0);
+                ui.set_width(inner_w);
+                ui.set_height(remaining_h);
+
+                let q = self.deck_search.trim().to_ascii_lowercase();
+                let filtered_indices: Vec<usize> = self
+                    .deck_tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        q.is_empty()
+                            || t.title.to_ascii_lowercase().contains(&q)
+                            || t.artist.to_ascii_lowercase().contains(&q)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.deck_search)
+                            .hint_text(s.deck_search_hint)
+                            .desired_width((inner_w - 64.0).max(80.0)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {}",
+                                filtered_indices.len(),
+                                s.deck_tracks_suffix
+                            ))
+                            .small()
+                            .color(egui::Color32::from_gray(150)),
+                        );
+                    });
+                });
+
+                // VirtualDJ-style 3-column header: Title | Artist | Format
+                let show_size = inner_w >= 290.0;
+                let meta_w = if show_size { 74.0 } else { 36.0 };
+                let text_w = (inner_w - meta_w - 14.0).max(100.0);
+                let title_col_w = (text_w * 0.56).max(60.0);
+                let artist_x_off = title_col_w + 6.0;
+
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::hover());
+                let hdr_p = ui.painter_at(hdr_rect);
+                let hdr_col_main = if dark {
+                    egui::Color32::from_gray(155)
+                } else {
+                    egui::Color32::from_gray(65)
+                };
+                let hdr_col_sub = if dark {
+                    egui::Color32::from_gray(140)
+                } else {
+                    egui::Color32::from_gray(85)
+                };
+                hdr_p.text(
+                    egui::pos2(hdr_rect.left() + 6.0, hdr_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    s.deck_col_title,
+                    egui::FontId::proportional(10.5),
+                    hdr_col_main,
+                );
+                hdr_p.text(
+                    egui::pos2(hdr_rect.left() + artist_x_off, hdr_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    s.deck_col_artist,
+                    egui::FontId::proportional(10.5),
+                    hdr_col_sub,
+                );
+                hdr_p.text(
+                    egui::pos2(hdr_rect.right() - 5.0, hdr_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    if show_size {
+                        format!("{}  {}", s.deck_col_format, s.deck_col_size)
+                    } else {
+                        s.deck_col_format.to_string()
+                    },
+                    egui::FontId::monospace(10.0),
+                    hdr_col_sub,
+                );
+                ui.separator();
+
+                let row_h = 21.0;
+                let cur_path = self.audio.deck.current_path();
+                let mut load_clicked: Option<PathBuf> = None;
+                let mut queue_clicked: Option<TrackEntry> = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("deck_track_list_scroll")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, filtered_indices.len(), |ui, row_range| {
+                        for row_i in row_range {
+                            let track = &self.deck_tracks[filtered_indices[row_i]];
+                            let is_cur = cur_path.as_deref() == Some(track.path.as_path());
+                            let bg = if is_cur {
+                                if dark {
+                                    egui::Color32::from_rgba_unmultiplied(45, 130, 165, 95)
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(25, 130, 215, 45)
+                                }
+                            } else if row_i % 2 == 1 {
+                                if dark {
+                                    egui::Color32::from_rgb(21, 24, 30)
+                                } else {
+                                    egui::Color32::from_rgb(238, 242, 248)
+                                }
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), row_h),
+                                egui::Sense::click(),
+                            );
+                            ui.painter().rect_filled(row_rect, 2.0, bg);
+
+                            if row_resp.double_clicked() {
+                                load_clicked = Some(track.path.clone());
+                            }
+                            let track_clone = track.clone();
+                            row_resp.context_menu(|ui| {
+                                if ui.button(s.deck_ctx_load).clicked() {
+                                    load_clicked = Some(track_clone.path.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button(s.deck_ctx_play_next).clicked() {
+                                    queue_clicked = Some(track_clone.clone());
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(s.deck_ctx_reveal).clicked() {
+                                    reveal_in_file_manager(&track_clone.path);
+                                    ui.close_menu();
+                                }
+                            });
+                            let hover_txt = if track.artist.is_empty() {
+                                format!(
+                                    "{} ({}, {})",
+                                    track.title,
+                                    track.ext,
+                                    Self::format_file_size(track.size_bytes)
+                                )
+                            } else {
+                                format!(
+                                    "{} — {} ({}, {})",
+                                    track.artist,
+                                    track.title,
+                                    track.ext,
+                                    Self::format_file_size(track.size_bytes)
+                                )
+                            };
+                            let _ = row_resp.on_hover_text(hover_txt);
+
+                            let title_col = if is_cur {
+                                if dark {
+                                    egui::Color32::from_rgb(105, 240, 255)
+                                } else {
+                                    egui::Color32::from_rgb(10, 95, 175)
+                                }
+                            } else if dark {
+                                egui::Color32::from_gray(225)
+                            } else {
+                                egui::Color32::from_gray(28)
+                            };
+                            let artist_col = if is_cur {
+                                if dark {
+                                    egui::Color32::from_rgb(160, 220, 235)
+                                } else {
+                                    egui::Color32::from_rgb(25, 115, 185)
+                                }
+                            } else if dark {
+                                egui::Color32::from_gray(155)
+                            } else {
+                                egui::Color32::from_gray(95)
+                            };
+
+                            // Small status dot / vector play triangle on left
+                            let text_left = if is_cur && playing {
+                                let cx = row_rect.left() + 8.0;
+                                let cy = row_rect.center().y;
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    vec![
+                                        egui::pos2(cx - 2.5, cy - 3.5),
+                                        egui::pos2(cx + 3.5, cy),
+                                        egui::pos2(cx - 2.5, cy + 3.5),
+                                    ],
+                                    title_col,
+                                    egui::Stroke::NONE,
+                                ));
+                                row_rect.left() + 16.0
+                            } else {
+                                row_rect.left() + 6.0
+                            };
+
+                            let title_right =
+                                (row_rect.left() + artist_x_off - 4.0).max(text_left + 30.0);
+                            let title_clip = egui::Rect::from_min_max(
+                                egui::pos2(text_left, row_rect.top()),
+                                egui::pos2(title_right, row_rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(title_clip).text(
+                                egui::pos2(text_left, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &track.title,
+                                egui::FontId::proportional(11.5),
+                                title_col,
+                            );
+
+                            let artist_left = row_rect.left() + artist_x_off;
+                            let artist_right =
+                                (row_rect.right() - meta_w - 4.0).max(artist_left + 20.0);
+                            if !track.artist.is_empty() && artist_right > artist_left + 12.0 {
+                                let artist_clip = egui::Rect::from_min_max(
+                                    egui::pos2(artist_left, row_rect.top()),
+                                    egui::pos2(artist_right, row_rect.bottom()),
+                                );
+                                ui.painter().with_clip_rect(artist_clip).text(
+                                    egui::pos2(artist_left, row_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    &track.artist,
+                                    egui::FontId::proportional(11.0),
+                                    artist_col,
+                                );
+                            }
+
+                            let meta_txt = if show_size {
+                                format!(
+                                    "{:>4} {:>5}",
+                                    track.ext,
+                                    Self::format_file_size(track.size_bytes)
+                                )
+                            } else {
+                                track.ext.clone()
+                            };
+                            ui.painter().text(
+                                egui::pos2(row_rect.right() - 5.0, row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                meta_txt,
+                                egui::FontId::monospace(10.0),
+                                egui::Color32::from_gray(135),
+                            );
+                        }
+                    });
+
+                if let Some(p) = load_clicked {
+                    self.audio.deck.load_paused(p);
+                    self.deck_shuffle_next = None;
+                    self.deck_ensure_shuffle_next();
+                }
+                if let Some(q) = queue_clicked {
+                    self.deck_queued_next = Some(q);
+                }
+            });
+    }
+
     /// Studio-grade 64-band logarithmic Real-Time Spectrum Analyzer (RTA) with peak-hold & hover readout.
     fn draw_spectrum_analyzer(&self, ui: &mut egui::Ui) {
         let width = ui.available_width().max(220.0);
@@ -628,18 +1930,39 @@ impl AmbisonicApp {
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
         let painter = ui.painter_at(rect);
 
-        painter.rect_filled(rect, 5.0, egui::Color32::from_rgb(13, 16, 22));
-        painter.rect_stroke(
+        let dark = ui.visuals().dark_mode;
+        let obs_blk = self.obs_black_mode;
+        painter.rect_filled(
             rect,
-            5.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(44)),
-            egui::StrokeKind::Inside,
+            if obs_blk { 0.0 } else { 5.0 },
+            if obs_blk {
+                egui::Color32::BLACK
+            } else if dark {
+                egui::Color32::from_rgb(13, 16, 22)
+            } else {
+                egui::Color32::from_rgb(56, 63, 74)
+            },
         );
+        if !obs_blk {
+            painter.rect_stroke(
+                rect,
+                5.0,
+                egui::Stroke::new(
+                    1.0_f32,
+                    if dark {
+                        egui::Color32::from_gray(44)
+                    } else {
+                        egui::Color32::from_rgb(145, 154, 168)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         let log_min = SPECTRUM_MIN_HZ.ln();
         let log_max = SPECTRUM_MAX_HZ.ln();
-        let plot_top = rect.top() + 6.0;
-        let plot_bot = rect.bottom() - 15.0;
+        let plot_top = if obs_blk { rect.top() + 3.0 } else { rect.top() + 6.0 };
+        let plot_bot = if obs_blk { rect.bottom() - 2.0 } else { rect.bottom() - 15.0 };
         let plot_h = (plot_bot - plot_top).max(10.0);
 
         let freq_to_x = |f: f32| -> f32 {
@@ -650,46 +1973,57 @@ impl AmbisonicApp {
         };
         let norm_to_y = |v: f32| -> f32 { plot_bot - v.clamp(0.0, 1.0) * plot_h };
 
-        // Horizontal dB grid lines (-12, -24, -48, -72 dBFS)
-        for db in [-12.0_f32, -24.0, -48.0, -72.0] {
-            let norm = ((db - SPECTRUM_FLOOR_DB) / (-SPECTRUM_FLOOR_DB)).clamp(0.0, 1.0);
-            let y = norm_to_y(norm);
-            painter.line_segment(
-                [egui::pos2(rect.left() + 3.0, y), egui::pos2(rect.right() - 3.0, y)],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(85, 95, 115, 28)),
-            );
-            painter.text(
-                egui::pos2(rect.right() - 5.0, y - 1.0),
-                egui::Align2::RIGHT_BOTTOM,
-                format!("{db:.0}"),
-                egui::FontId::monospace(8.5),
-                egui::Color32::from_gray(85),
-            );
-        }
+        if !obs_blk {
+            // Horizontal dB grid lines (-12, -24, -48, -72 dBFS)
+            for db in [-12.0_f32, -24.0, -48.0, -72.0] {
+                let norm = ((db - SPECTRUM_FLOOR_DB) / (-SPECTRUM_FLOOR_DB)).clamp(0.0, 1.0);
+                let y = norm_to_y(norm);
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.left() + 3.0, y),
+                        egui::pos2(rect.right() - 3.0, y),
+                    ],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(85, 95, 115, 28),
+                    ),
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 5.0, y - 1.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    format!("{db:.0}"),
+                    egui::FontId::monospace(8.5),
+                    egui::Color32::from_gray(85),
+                );
+            }
 
-        // Vertical log-frequency grid lines & labels
-        for (f, lbl) in [
-            (50.0, "50"),
-            (100.0, "100"),
-            (200.0, "200"),
-            (500.0, "500"),
-            (1000.0, "1k"),
-            (2000.0, "2k"),
-            (5000.0, "5k"),
-            (10000.0, "10k"),
-        ] {
-            let x = freq_to_x(f);
-            painter.line_segment(
-                [egui::pos2(x, plot_top), egui::pos2(x, plot_bot)],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(85, 95, 115, 28)),
-            );
-            painter.text(
-                egui::pos2(x, rect.bottom() - 2.0),
-                egui::Align2::CENTER_BOTTOM,
-                lbl,
-                egui::FontId::monospace(9.0),
-                egui::Color32::from_gray(115),
-            );
+            // Vertical log-frequency grid lines & labels
+            for (f, lbl) in [
+                (50.0, "50"),
+                (100.0, "100"),
+                (200.0, "200"),
+                (500.0, "500"),
+                (1000.0, "1k"),
+                (2000.0, "2k"),
+                (5000.0, "5k"),
+                (10000.0, "10k"),
+            ] {
+                let x = freq_to_x(f);
+                painter.line_segment(
+                    [egui::pos2(x, plot_top), egui::pos2(x, plot_bot)],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(85, 95, 115, 28),
+                    ),
+                );
+                painter.text(
+                    egui::pos2(x, rect.bottom() - 2.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    lbl,
+                    egui::FontId::monospace(9.0),
+                    egui::Color32::from_gray(115),
+                );
+            }
         }
 
         // Smooth filled RTA curve + peak-hold envelope
@@ -772,11 +2106,27 @@ impl AmbisonicApp {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
         let painter = ui.painter_at(rect);
 
-        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(16, 19, 26));
+        let dark = ui.visuals().dark_mode;
+        painter.rect_filled(
+            rect,
+            6.0,
+            if dark {
+                egui::Color32::from_rgb(16, 19, 26)
+            } else {
+                egui::Color32::from_rgb(56, 63, 74)
+            },
+        );
         painter.rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(48)),
+            egui::Stroke::new(
+                1.0_f32,
+                if dark {
+                    egui::Color32::from_gray(48)
+                } else {
+                    egui::Color32::from_rgb(145, 154, 168)
+                },
+            ),
             egui::StrokeKind::Inside,
         );
 
@@ -941,11 +2291,11 @@ impl AmbisonicApp {
         );
     }
 
-    fn draw_core_controls(&mut self, ui: &mut egui::Ui) {
+    /// Audio Routing & Window Size Presets rendered inside the Settings dialog.
+    fn draw_audio_routing_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let lang = self.language;
         let s = lang.strings();
 
-        ui.heading(s.sec_audio_routing);
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -962,14 +2312,10 @@ impl AmbisonicApp {
                 s.btn_start
             };
             if ui.button(btn_label).clicked() {
-                let was_running = self.audio.is_running;
                 self.audio.toggle_stream(
                     Arc::clone(&self.shared_params),
                     Arc::clone(&self.shared_telemetry),
                 );
-                if !was_running && self.audio.is_running {
-                    self.demo_mode = false;
-                }
             }
             #[cfg(target_os = "windows")]
             if self.audio.backend == AudioBackend::Asio && ui.button(s.btn_asio_panel).clicked() {
@@ -977,7 +2323,8 @@ impl AmbisonicApp {
             }
         });
 
-        let combo_w = (ui.available_width() - 86.0).clamp(150.0, 220.0);
+        ui.add_space(4.0);
+        let combo_w = (ui.available_width() - 92.0).clamp(180.0, 260.0);
 
         let cur_in = self
             .audio
@@ -1082,21 +2429,860 @@ impl AmbisonicApp {
                 });
         });
 
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // Theme selector (Dark / Light / Follow System)
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.params.monitor_enabled, s.chk_enable_monitor);
-            if self.audio.is_running && !self.audio.monitor_active && self.params.monitor_enabled {
-                ui.label(
-                    egui::RichText::new(s.monitor_restart_hint)
-                        .small()
-                        .color(egui::Color32::from_rgb(245, 190, 80)),
-                );
+            ui.label(egui::RichText::new(s.lbl_theme).strong());
+            ui.add_space(8.0);
+            for t in AppTheme::ALL {
+                if ui
+                    .selectable_label(self.theme == t, lang.theme_label(t))
+                    .clicked()
+                {
+                    self.theme = t;
+                    ctx.set_theme(t.to_egui());
+                }
             }
         });
-        if self.params.monitor_enabled {
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // Window aspect-ratio / physical-pixel resolution presets for exact OBS Window Capture
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let cur_phys_w = (self.window_width * ppp).round();
+        let cur_phys_h = (self.window_height * ppp).round();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(s.sec_window_presets).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: {:.0}×{:.0}px ({:.0}%)",
+                        s.lbl_window_current,
+                        cur_phys_w,
+                        cur_phys_h,
+                        ppp * 100.0
+                    ))
+                    .monospace()
+                    .small()
+                    .color(egui::Color32::from_gray(150)),
+                );
+            });
+        });
+        ui.add_space(4.0);
+
+        const PRESETS: &[(&str, f32, f32)] = &[
+            ("16:9  1280×720 (720p)", 1280.0, 720.0),
+            ("16:9  1600×900 (900p)", 1600.0, 900.0),
+            ("16:9  1920×1080 (1080p)", 1920.0, 1080.0),
+            ("16:9  2560×1440 (2K QHD)", 2560.0, 1440.0),
+            ("16:10 1280×800", 1280.0, 800.0),
+            ("16:10 1440×900", 1440.0, 900.0),
+            ("16:10 1920×1200", 1920.0, 1200.0),
+            ("16:10 2560×1600 (2K+)", 2560.0, 1600.0),
+            ("4:3   1024×768", 1024.0, 768.0),
+            ("4:3   1200×900", 1200.0, 900.0),
+            ("4:3   1600×1200", 1600.0, 1200.0),
+            ("4:3   1920×1440 (2K)", 1920.0, 1440.0),
+            ("18:9  1440×720", 1440.0, 720.0),
+            ("18:9  2160×1080", 2160.0, 1080.0),
+            ("18:9  2880×1440 (2K)", 2880.0, 1440.0),
+            ("9:18  540×1080", 540.0, 1080.0),
+            ("9:16  720×1280", 720.0, 1280.0),
+            ("9:16  1080×1920", 1080.0, 1920.0),
+        ];
+
+        let cur_preset_label = PRESETS
+            .iter()
+            .find(|&&(_, w, h)| {
+                (self.pending_win_w - w).abs() < 1.0 && (self.pending_win_h - h).abs() < 1.0
+            })
+            .map(|&(lbl, _, _)| lbl.to_string())
+            .unwrap_or_else(|| {
+                format!("{:.0}×{:.0}", self.pending_win_w, self.pending_win_h)
+            });
+
+        egui::ComboBox::from_id_salt("win_size_preset_cb")
+            .selected_text(cur_preset_label)
+            .width(ui.available_width() - 8.0)
+            .show_ui(ui, |ui| {
+                for &(label, w, h) in PRESETS {
+                    let selected = (self.pending_win_w - w).abs() < 1.0
+                        && (self.pending_win_h - h).abs() < 1.0;
+                    if ui
+                        .selectable_label(selected, egui::RichText::new(label).monospace())
+                        .clicked()
+                    {
+                        self.pending_win_w = w;
+                        self.pending_win_h = h;
+                    }
+                }
+            });
+
+        ui.add_space(6.0);
+        let dark = ui.visuals().dark_mode;
+        ui.horizontal(|ui| {
             ui.add(
-                egui::Slider::new(&mut self.params.monitor_gain_db, -36.0..=12.0)
-                    .text(s.sld_monitor_gain),
+                egui::DragValue::new(&mut self.pending_win_w)
+                    .range(360.0..=3840.0)
+                    .speed(4.0)
+                    .prefix("W ")
+                    .fixed_decimals(0),
             );
+            ui.label("×");
+            ui.add(
+                egui::DragValue::new(&mut self.pending_win_h)
+                    .range(540.0..=2160.0)
+                    .speed(4.0)
+                    .prefix("H ")
+                    .fixed_decimals(0),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(
+                        egui::RichText::new(s.btn_apply_window_size)
+                            .strong()
+                            .color(if dark {
+                                egui::Color32::from_rgb(100, 230, 165)
+                            } else {
+                                egui::Color32::from_rgb(16, 132, 68)
+                            }),
+                    )
+                    .clicked()
+                {
+                    let phys_w = self.pending_win_w.round().clamp(360.0, 3840.0);
+                    let phys_h = self.pending_win_h.round().clamp(540.0, 2160.0);
+                    // Convert physical pixels to logical points so Windows HiDPI scaling
+                    // yields the EXACT physical pixel size for OBS Window Capture!
+                    let log_w = (phys_w / ppp).round().max(360.0);
+                    let log_h = (phys_h / ppp).round().max(540.0);
+                    self.window_maximized = false;
+                    self.window_width = log_w;
+                    self.window_height = log_h;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        log_w, log_h,
+                    )));
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.obs_black_mode, s.chk_obs_black_mode);
+
+        // OSC Remote Control (UDP Receiver)
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(s.sec_osc).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (status_txt, status_col) = match &self.osc.status {
+                    crate::osc::OscStatus::Listening(p) => (
+                        format!("● {} :{p}", s.osc_listening),
+                        if dark {
+                            egui::Color32::from_rgb(95, 225, 145)
+                        } else {
+                            egui::Color32::from_rgb(16, 132, 68)
+                        },
+                    ),
+                    crate::osc::OscStatus::Error(err) => (
+                        err.clone(),
+                        if dark {
+                            egui::Color32::from_rgb(255, 115, 115)
+                        } else {
+                            egui::Color32::from_rgb(190, 35, 35)
+                        },
+                    ),
+                    crate::osc::OscStatus::Stopped => (
+                        s.osc_stopped.to_string(),
+                        if dark {
+                            egui::Color32::from_gray(145)
+                        } else {
+                            egui::Color32::from_gray(110)
+                        },
+                    ),
+                };
+                ui.label(egui::RichText::new(status_txt).small().color(status_col));
+            });
+        });
+        ui.add_space(3.0);
+        ui.checkbox(&mut self.osc_enabled, s.chk_osc_enabled);
+        ui.horizontal(|ui| {
+            ui.label(s.lbl_osc_port);
+            let mut port_i32 = self.osc_port as i32;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut port_i32)
+                        .range(1024..=65535)
+                        .speed(1.0),
+                )
+                .changed()
+            {
+                self.osc_port = port_i32.clamp(1024, 65535) as u16;
+            }
+            if self.osc.rx_count > 0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {} | {}: {}",
+                            s.osc_rx_count, self.osc.rx_count, s.osc_last_msg, self.osc.last_summary
+                        ))
+                        .small()
+                        .monospace()
+                        .color(if dark {
+                            egui::Color32::from_gray(165)
+                        } else {
+                            egui::Color32::from_gray(90)
+                        }),
+                    );
+                });
+            }
+        });
+        ui.collapsing(s.osc_help_title, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("osc_addr_ref_scroll")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "/mic/gain (-24..24) | /mic/mute (bool) | /mic/hpf (bool)\n\
+                             /mic/trim/1..4 (-18..18) | /mic/trim_l, /mic/trim_r (-24..12)\n\
+                             /monitor/enabled (bool) | /monitor/gain (-36..12)\n\
+                             /app/enabled | /app/gain (-60..6) | /app/pitch (-12..12) | /app/monitor\n\
+                             /ambisonic/yaw, pitch, roll | /ambisonic/orientation (y,p,r)\n\
+                             /ambisonic/angle, directivity, width, z_suppress\n\
+                             /ambisonic/focus/{enabled,az,el,amount}\n\
+                             /ambisonic/null/{enabled,az,el,depth}\n\
+                             /binaural/enabled | /binaural/src_xy (x,y) | /binaural/src_x, src_y\n\
+                             /binaural/head_x, head_y, head_yaw, ear_spacing, room\n\
+                             /fx/denoise{,/learn,/strength} | /fx/gate{,/threshold} | /fx/dehiss\n\
+                             /fx/eq{,/low,/mid,/high,/low_cut,/high_cut} | /fx/deesser\n\
+                             /fx/autotune{,/speed,/mix} | /fx/voice_changer{,/pitch,/formant,/robot}\n\
+                             /fx/comp{,/threshold,/makeup} | /fx/exciter{,/warmth,/air}\n\
+                             /fx/echo{,/wet,/time,/feedback} | /fx/reverb{,/wet,/size,/decay}\n\
+                             /fx/ducking{,/depth}\n\
+                             /deck/play, pause, toggle, stop, next, prev, brake\n\
+                             /deck/gain (-60..6) | /deck/pitch (-12..12) | /deck/seek (0..1) | /deck/monitor",
+                        )
+                        .small()
+                        .monospace(),
+                    );
+                });
+        });
+    }
+
+    /// Dispatch a single incoming OSC 1.0 message into live DSP parameters or Deck transport.
+    fn apply_osc_message(&mut self, msg: &crate::osc::OscMessage) {
+        let p = &mut self.params;
+        match msg.addr.as_str() {
+            // --- Mic & Mixer ---
+            "/mic/gain" => {
+                if let Some(v) = msg.f32(0) {
+                    p.output_gain_db = v.clamp(-24.0, 24.0);
+                }
+            }
+            "/mic/mute" => {
+                if let Some(b) = msg.bool(0) {
+                    p.muted = b;
+                } else {
+                    p.muted = !p.muted;
+                }
+            }
+            "/mic/hpf" => {
+                if let Some(b) = msg.bool(0) {
+                    p.hpf_enabled = b;
+                }
+            }
+            "/mic/trim/1" => {
+                if let Some(v) = msg.f32(0) {
+                    p.channel_trim_db[0] = v.clamp(-18.0, 18.0);
+                }
+            }
+            "/mic/trim/2" => {
+                if let Some(v) = msg.f32(0) {
+                    p.channel_trim_db[1] = v.clamp(-18.0, 18.0);
+                }
+            }
+            "/mic/trim/3" => {
+                if let Some(v) = msg.f32(0) {
+                    p.channel_trim_db[2] = v.clamp(-18.0, 18.0);
+                }
+            }
+            "/mic/trim/4" => {
+                if let Some(v) = msg.f32(0) {
+                    p.channel_trim_db[3] = v.clamp(-18.0, 18.0);
+                }
+            }
+            "/mic/trim_l" => {
+                if let Some(v) = msg.f32(0) {
+                    p.output_lr_trim_db[0] = v.clamp(-24.0, 12.0);
+                }
+            }
+            "/mic/trim_r" => {
+                if let Some(v) = msg.f32(0) {
+                    p.output_lr_trim_db[1] = v.clamp(-24.0, 12.0);
+                }
+            }
+            "/monitor/enabled" => {
+                if let Some(b) = msg.bool(0) {
+                    p.monitor_enabled = b;
+                } else {
+                    p.monitor_enabled = !p.monitor_enabled;
+                }
+            }
+            "/monitor/gain" => {
+                if let Some(v) = msg.f32(0) {
+                    p.monitor_gain_db = v.clamp(-36.0, 12.0);
+                }
+            }
+            "/app/enabled" => {
+                if let Some(b) = msg.bool(0) {
+                    p.app_capture_enabled = b;
+                }
+            }
+            "/app/gain" => {
+                if let Some(v) = msg.f32(0) {
+                    p.app_capture_gain_db = v.clamp(-60.0, 6.0);
+                }
+            }
+            "/app/pitch" => {
+                if let Some(v) = msg.f32(0) {
+                    p.app_pitch_semi = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/app/monitor" => {
+                if let Some(b) = msg.bool(0) {
+                    p.app_route_to_monitor = b;
+                }
+            }
+
+            // --- Ambisonic 3D Orientation & Spatial FX ---
+            "/ambisonic/yaw" => {
+                if let Some(v) = msg.f32(0) {
+                    p.yaw_deg = v.clamp(-180.0, 180.0);
+                }
+            }
+            "/ambisonic/pitch" => {
+                if let Some(v) = msg.f32(0) {
+                    p.pitch_deg = v.clamp(-90.0, 90.0);
+                }
+            }
+            "/ambisonic/roll" => {
+                if let Some(v) = msg.f32(0) {
+                    p.roll_deg = v.clamp(-180.0, 180.0);
+                }
+            }
+            "/ambisonic/orientation" => {
+                if let Some(y) = msg.f32(0) {
+                    p.yaw_deg = y.clamp(-180.0, 180.0);
+                }
+                if let Some(pt) = msg.f32(1) {
+                    p.pitch_deg = pt.clamp(-90.0, 90.0);
+                }
+                if let Some(r) = msg.f32(2) {
+                    p.roll_deg = r.clamp(-180.0, 180.0);
+                }
+            }
+            "/ambisonic/angle" => {
+                if let Some(v) = msg.f32(0) {
+                    p.stereo_angle_deg = v.clamp(10.0, 180.0);
+                }
+            }
+            "/ambisonic/directivity" => {
+                if let Some(v) = msg.f32(0) {
+                    p.directivity = v.clamp(0.0, 1.0);
+                }
+            }
+            "/ambisonic/width" => {
+                if let Some(v) = msg.f32(0) {
+                    p.stereo_width = v.clamp(0.0, 3.0);
+                }
+            }
+            "/ambisonic/z_suppress" => {
+                if let Some(v) = msg.f32(0) {
+                    p.ambi_z_suppress = v.clamp(0.0, 1.0);
+                }
+            }
+            "/ambisonic/focus/enabled" => {
+                if let Some(b) = msg.bool(0) {
+                    p.ambi_focus_enabled = b;
+                }
+            }
+            "/ambisonic/focus/az" => {
+                if let Some(v) = msg.f32(0) {
+                    p.ambi_focus_az_deg = v.clamp(-180.0, 180.0);
+                }
+            }
+            "/ambisonic/focus/el" => {
+                if let Some(v) = msg.f32(0) {
+                    p.ambi_focus_el_deg = v.clamp(-90.0, 90.0);
+                }
+            }
+            "/ambisonic/focus/amount" => {
+                if let Some(v) = msg.f32(0) {
+                    p.ambi_focus_amount = v.clamp(0.0, 1.0);
+                }
+            }
+            "/ambisonic/null/enabled" => {
+                if let Some(b) = msg.bool(0) {
+                    p.ambi_null_enabled = b;
+                }
+            }
+            "/ambisonic/null/az" => {
+                if let Some(v) = msg.f32(0) {
+                    p.ambi_null_az_deg = v.clamp(-180.0, 180.0);
+                }
+            }
+            "/ambisonic/null/el" => {
+                if let Some(v) = msg.f32(0) {
+                    p.ambi_null_el_deg = v.clamp(-90.0, 90.0);
+                }
+            }
+            "/ambisonic/null/depth" => {
+                if let Some(v) = msg.f32(0) {
+                    p.ambi_null_depth = v.clamp(0.0, 1.0);
+                }
+            }
+
+            // --- Mono -> Binaural 2D Spatializer ---
+            "/binaural/enabled" => {
+                if let Some(b) = msg.bool(0) {
+                    p.mono_spatial_enabled = b;
+                } else {
+                    p.mono_spatial_enabled = !p.mono_spatial_enabled;
+                }
+            }
+            "/binaural/src_x" => {
+                if let Some(v) = msg.f32(0) {
+                    p.mono_src_x = v.clamp(-2.5, 2.5);
+                }
+            }
+            "/binaural/src_y" => {
+                if let Some(v) = msg.f32(0) {
+                    p.mono_src_y = v.clamp(-2.5, 2.5);
+                }
+            }
+            "/binaural/src_xy" => {
+                if let Some(x) = msg.f32(0) {
+                    p.mono_src_x = x.clamp(-2.5, 2.5);
+                }
+                if let Some(y) = msg.f32(1) {
+                    p.mono_src_y = y.clamp(-2.5, 2.5);
+                }
+            }
+            "/binaural/head_x" => {
+                if let Some(v) = msg.f32(0) {
+                    p.mono_head_x = v.clamp(-1.5, 1.5);
+                }
+            }
+            "/binaural/head_y" => {
+                if let Some(v) = msg.f32(0) {
+                    p.mono_head_y = v.clamp(-1.5, 1.5);
+                }
+            }
+            "/binaural/head_yaw" => {
+                if let Some(v) = msg.f32(0) {
+                    p.mono_head_yaw_deg = v.clamp(-180.0, 180.0);
+                }
+            }
+            "/binaural/ear_spacing" => {
+                if let Some(v) = msg.f32(0) {
+                    p.mono_ear_spacing_m = v.clamp(0.10, 0.36);
+                }
+            }
+            "/binaural/room" => {
+                if let Some(v) = msg.f32(0) {
+                    p.mono_room_amount = v.clamp(0.0, 1.0);
+                }
+            }
+
+            // --- Output FX Toggles & Core Params ---
+            "/fx/denoise" => {
+                if let Some(b) = msg.bool(0) {
+                    p.denoise_enabled = b;
+                }
+            }
+            "/fx/denoise/learn" => {
+                if msg.is_trigger() {
+                    p.denoise_enabled = true;
+                    p.denoise_learn_seq = p.denoise_learn_seq.wrapping_add(1);
+                }
+            }
+            "/fx/denoise/strength" => {
+                if let Some(v) = msg.f32(0) {
+                    p.denoise_strength = v.clamp(0.0, 1.0);
+                }
+            }
+            "/fx/gate" => {
+                if let Some(b) = msg.bool(0) {
+                    p.gate_enabled = b;
+                }
+            }
+            "/fx/gate/threshold" => {
+                if let Some(v) = msg.f32(0) {
+                    p.gate_threshold_db = v.clamp(-80.0, -10.0);
+                }
+            }
+            "/fx/dehiss" => {
+                if let Some(b) = msg.bool(0) {
+                    p.dehiss_enabled = b;
+                }
+            }
+            "/fx/eq" => {
+                if let Some(b) = msg.bool(0) {
+                    p.eq_enabled = b;
+                }
+            }
+            "/fx/eq/low" => {
+                if let Some(v) = msg.f32(0) {
+                    p.eq_low_db = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/fx/eq/mid" => {
+                if let Some(v) = msg.f32(0) {
+                    p.eq_mid_db = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/fx/eq/high" => {
+                if let Some(v) = msg.f32(0) {
+                    p.eq_high_db = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/fx/eq/low_cut" => {
+                if let Some(v) = msg.f32(0) {
+                    p.eq_low_cut_hz = v.clamp(20.0, 400.0);
+                }
+            }
+            "/fx/eq/high_cut" => {
+                if let Some(v) = msg.f32(0) {
+                    p.eq_high_cut_hz = v.clamp(3000.0, 20000.0);
+                }
+            }
+            "/fx/deesser" => {
+                if let Some(b) = msg.bool(0) {
+                    p.deesser_enabled = b;
+                }
+            }
+            "/fx/autotune" => {
+                if let Some(b) = msg.bool(0) {
+                    p.autotune_enabled = b;
+                }
+            }
+            "/fx/autotune/speed" => {
+                if let Some(v) = msg.f32(0) {
+                    p.autotune_speed = v.clamp(0.0, 1.0);
+                }
+            }
+            "/fx/autotune/mix" => {
+                if let Some(v) = msg.f32(0) {
+                    p.autotune_mix = v.clamp(0.0, 1.0);
+                }
+            }
+            "/fx/voice_changer" => {
+                if let Some(b) = msg.bool(0) {
+                    p.vc_enabled = b;
+                }
+            }
+            "/fx/voice_changer/pitch" => {
+                if let Some(v) = msg.f32(0) {
+                    p.vc_pitch_semi = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/fx/voice_changer/formant" => {
+                if let Some(v) = msg.f32(0) {
+                    p.vc_formant_semi = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/fx/voice_changer/robot" => {
+                if let Some(b) = msg.bool(0) {
+                    p.vc_robot = b;
+                }
+            }
+            "/fx/comp" => {
+                if let Some(b) = msg.bool(0) {
+                    p.comp_enabled = b;
+                }
+            }
+            "/fx/comp/threshold" => {
+                if let Some(v) = msg.f32(0) {
+                    p.comp_threshold_db = v.clamp(-48.0, 0.0);
+                }
+            }
+            "/fx/comp/makeup" => {
+                if let Some(v) = msg.f32(0) {
+                    p.comp_makeup_db = v.clamp(0.0, 18.0);
+                }
+            }
+            "/fx/exciter" => {
+                if let Some(b) = msg.bool(0) {
+                    p.exciter_enabled = b;
+                }
+            }
+            "/fx/exciter/warmth" => {
+                if let Some(v) = msg.f32(0) {
+                    p.exciter_warmth = v.clamp(0.0, 1.0);
+                }
+            }
+            "/fx/exciter/air" => {
+                if let Some(v) = msg.f32(0) {
+                    p.exciter_air = v.clamp(0.0, 1.0);
+                }
+            }
+            "/fx/echo" => {
+                if let Some(b) = msg.bool(0) {
+                    p.echo_enabled = b;
+                }
+            }
+            "/fx/echo/wet" => {
+                if let Some(v) = msg.f32(0) {
+                    p.echo_wet = v.clamp(0.0, 0.85);
+                }
+            }
+            "/fx/echo/time" => {
+                if let Some(v) = msg.f32(0) {
+                    p.echo_time_ms = v.clamp(40.0, 800.0);
+                }
+            }
+            "/fx/echo/feedback" => {
+                if let Some(v) = msg.f32(0) {
+                    p.echo_feedback = v.clamp(0.0, 0.82);
+                }
+            }
+            "/fx/reverb" => {
+                if let Some(b) = msg.bool(0) {
+                    p.reverb_enabled = b;
+                }
+            }
+            "/fx/reverb/wet" => {
+                if let Some(v) = msg.f32(0) {
+                    p.reverb_wet = v.clamp(0.0, 1.0);
+                }
+            }
+            "/fx/reverb/size" => {
+                if let Some(v) = msg.f32(0) {
+                    p.reverb_room_size = v.clamp(0.2, 1.0);
+                }
+            }
+            "/fx/reverb/decay" => {
+                if let Some(v) = msg.f32(0) {
+                    p.reverb_decay_sec = v.clamp(0.2, 8.0);
+                }
+            }
+            "/fx/ducking" => {
+                if let Some(b) = msg.bool(0) {
+                    p.duck_enabled = b;
+                }
+            }
+            "/fx/ducking/depth" => {
+                if let Some(v) = msg.f32(0) {
+                    p.duck_depth_db = v.clamp(0.0, 24.0);
+                }
+            }
+
+            // --- Local Music Deck ---
+            "/deck/gain" => {
+                if let Some(v) = msg.f32(0) {
+                    p.deck_gain_db = v.clamp(-60.0, 6.0);
+                }
+            }
+            "/deck/pitch" => {
+                if let Some(v) = msg.f32(0) {
+                    p.deck_pitch_semi = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/deck/monitor" => {
+                if let Some(b) = msg.bool(0) {
+                    p.deck_route_to_monitor = b;
+                }
+            }
+            "/deck/play" => {
+                if msg.is_trigger() && !self.audio.deck.is_playing() {
+                    if self.audio.deck.current_path().is_none() {
+                        if let Some(first) = self.deck_tracks.first() {
+                            self.audio.deck.load_and_play(first.path.clone());
+                        }
+                    } else {
+                        self.audio.deck.toggle_play_pause();
+                    }
+                }
+            }
+            "/deck/pause" => {
+                if msg.is_trigger() && self.audio.deck.is_playing() {
+                    self.audio.deck.toggle_play_pause();
+                }
+            }
+            "/deck/toggle" => {
+                if msg.is_trigger() {
+                    if self.audio.deck.current_path().is_none() {
+                        if let Some(first) = self.deck_tracks.first() {
+                            self.audio.deck.load_and_play(first.path.clone());
+                        }
+                    } else {
+                        self.audio.deck.toggle_play_pause();
+                    }
+                }
+            }
+            "/deck/stop" => {
+                if msg.is_trigger() {
+                    self.audio.deck.stop();
+                }
+            }
+            "/deck/next" => {
+                if msg.is_trigger() {
+                    self.deck_step_track(1, true);
+                }
+            }
+            "/deck/prev" => {
+                if msg.is_trigger() {
+                    self.deck_step_track(-1, true);
+                }
+            }
+            "/deck/brake" => {
+                if msg.is_trigger() {
+                    if self.audio.deck.is_playing() {
+                        self.audio.deck.trigger_vinyl_brake(self.deck_brake_sec);
+                    } else {
+                        self.audio.deck.trigger_vinyl_spin_up(self.deck_brake_sec);
+                    }
+                }
+            }
+            "/deck/seek" => {
+                if let Some(v) = msg.f32(0) {
+                    self.audio.deck.seek_fraction(v.clamp(0.0, 1.0));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Large tactile hardware-style circular Power button (`⏻`) for Start/Stop audio engine.
+    fn draw_power_button(ui: &mut egui::Ui, is_running: bool, tooltip: &str) -> egui::Response {
+        let size = 46.0_f32;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let painter = ui.painter_at(rect);
+        let center = rect.center();
+        let radius = size * 0.45;
+        let hovered = resp.hovered();
+
+        let (bg, ring_col, icon_col, glow_col) = if is_running {
+            (
+                egui::Color32::from_rgb(20, 46, 35),
+                egui::Color32::from_rgb(68, 232, 145),
+                egui::Color32::from_rgb(105, 250, 170),
+                egui::Color32::from_rgba_unmultiplied(55, 230, 135, if hovered { 68 } else { 42 }),
+            )
+        } else {
+            (
+                if hovered {
+                    egui::Color32::from_rgb(38, 43, 54)
+                } else {
+                    egui::Color32::from_rgb(26, 30, 38)
+                },
+                if hovered {
+                    egui::Color32::from_rgb(165, 180, 200)
+                } else {
+                    egui::Color32::from_gray(88)
+                },
+                if hovered {
+                    egui::Color32::from_rgb(235, 240, 250)
+                } else {
+                    egui::Color32::from_gray(165)
+                },
+                egui::Color32::TRANSPARENT,
+            )
+        };
+
+        if is_running {
+            painter.circle_filled(center, radius + 3.0, glow_col);
+        }
+        painter.circle_filled(center, radius, bg);
+        painter.circle_stroke(center, radius, egui::Stroke::new(1.8_f32, ring_col));
+
+        // Draw crisp `⏻` power symbol: 270° open arc (gap at 12 o'clock) + top vertical stem
+        let sym_r = radius * 0.48;
+        let gap_half = 0.56_f32; // radians on each side of -PI/2 (12 o'clock)
+        let start_a = -std::f32::consts::FRAC_PI_2 + gap_half;
+        let end_a = 1.5 * std::f32::consts::PI - gap_half;
+        let segs = 24usize;
+        let mut pts = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let a = start_a + (end_a - start_a) * (i as f32 / segs as f32);
+            pts.push(egui::pos2(center.x + sym_r * a.cos(), center.y + sym_r * a.sin()));
+        }
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(2.4_f32, icon_col)));
+        painter.line_segment(
+            [
+                egui::pos2(center.x, center.y - sym_r * 1.18),
+                egui::pos2(center.x, center.y - sym_r * 0.12),
+            ],
+            egui::Stroke::new(2.4_f32, icon_col),
+        );
+
+        resp.on_hover_text(tooltip)
+    }
+
+    fn draw_core_controls(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+        let s = lang.strings();
+        let combo_w = (ui.available_width() - 86.0).clamp(150.0, 220.0);
+
+        // Top block: Monitor controls on left + large tactile Power button (`⏻`) on right
+        let row_w = ui.available_width();
+        let left_w = (row_w - 56.0).max(150.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(row_w, 50.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 50.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.params.monitor_enabled, s.chk_enable_monitor);
+                            if self.audio.is_running
+                                && !self.audio.monitor_active
+                                && self.params.monitor_enabled
+                            {
+                                ui.label(
+                                    egui::RichText::new(s.monitor_restart_hint)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(245, 190, 80)),
+                                );
+                            }
+                        });
+                        if self.params.monitor_enabled {
+                            ui.add(
+                                egui::Slider::new(&mut self.params.monitor_gain_db, -36.0..=12.0)
+                                    .text(s.sld_monitor_gain),
+                            );
+                        }
+                    },
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tip = if self.audio.is_running {
+                        s.btn_stop
+                    } else {
+                        s.btn_start
+                    };
+                    if Self::draw_power_button(ui, self.audio.is_running, tip).clicked() {
+                        self.audio.toggle_stream(
+                            Arc::clone(&self.shared_params),
+                            Arc::clone(&self.shared_telemetry),
+                        );
+                    }
+                });
+            },
+        );
+        if self.params.monitor_enabled {
             ui.label(
                 egui::RichText::new(s.monitor_feedback_tip)
                     .small()
@@ -1138,14 +3324,18 @@ impl AmbisonicApp {
                 });
             ui.add_space(4.0);
             ui.columns(2, |cols| {
-                let g_txt = format!("{:+.1}dB", self.params.app_capture_gain_db);
+                let g_txt = if self.params.app_capture_gain_db <= -59.9 {
+                    "-∞ dB".to_string()
+                } else {
+                    format!("{:+.1}dB", self.params.app_capture_gain_db)
+                };
                 Self::draw_fl_knob(
                     &mut cols[0],
                     "GAIN",
                     s.sld_app_gain,
                     &mut self.params.app_capture_gain_db,
-                    -36.0,
-                    12.0,
+                    -60.0,
+                    6.0,
                     -6.0,
                     false,
                     false,
@@ -1170,8 +3360,25 @@ impl AmbisonicApp {
                 );
             });
             ui.checkbox(&mut self.params.app_route_to_monitor, s.chk_app_to_monitor);
-            ui.checkbox(&mut self.params.duck_enabled, s.chk_ducking);
-            if self.params.duck_enabled {
+            if let Some(status) = self.audio.app_capture_status() {
+                ui.label(
+                    egui::RichText::new(status)
+                        .small()
+                        .color(egui::Color32::from_rgb(105, 225, 165)),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(s.app_capture_bypass_tip)
+                        .small()
+                        .color(egui::Color32::from_gray(145)),
+                );
+            }
+        }
+
+        // Always visible: Sidechain Ducking applies to both Local Music Deck & Captured App Audio
+        ui.add_space(2.0);
+        ui.checkbox(&mut self.params.duck_enabled, s.chk_ducking);
+        if self.params.duck_enabled {
                 ui.checkbox(&mut self.params.duck_stereo_link, s.chk_duck_stereo_link);
                 egui::ComboBox::from_label(s.lbl_duck_mode)
                     .selected_text(lang.duck_mode_label(self.params.duck_mode))
@@ -1301,271 +3508,660 @@ impl AmbisonicApp {
                         );
                     });
                 }
-            }
-            if let Some(status) = self.audio.app_capture_status() {
-                ui.label(
-                    egui::RichText::new(status)
-                        .small()
-                        .color(egui::Color32::from_rgb(105, 225, 165)),
-                );
-            } else {
-                ui.label(
-                    egui::RichText::new(s.app_capture_bypass_tip)
-                        .small()
-                        .color(egui::Color32::from_gray(145)),
-                );
-            }
         }
 
         if self.params.input_mode == InputMode::Ambisonic4ch {
             ui.separator();
-            ui.heading(s.sec_orientation);
-            egui::ComboBox::from_label(s.lbl_mount)
-                .selected_text(lang.mount_label(self.params.mount))
-                .width(combo_w)
-                .truncate()
-                .show_ui(ui, |ui| {
-                    for m in [
-                        MountOrientation::Upright,
-                        MountOrientation::Inverted,
-                        MountOrientation::EndFire,
-                    ] {
-                        ui.selectable_value(&mut self.params.mount, m, lang.mount_label(m));
-                    }
+            ui.horizontal(|ui| {
+                ui.heading(s.sec_orientation);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    Self::draw_fx_collapse_btn(ui, &mut self.core_collapsed[0]);
                 });
-
-            ui.add(egui::Slider::new(&mut self.params.yaw_deg, -180.0..=180.0).text(s.sld_yaw));
-            ui.add(egui::Slider::new(&mut self.params.pitch_deg, -90.0..=90.0).text(s.sld_pitch));
-            ui.add(egui::Slider::new(&mut self.params.roll_deg, -180.0..=180.0).text(s.sld_roll));
-            if ui.button(s.btn_reset_orientation).clicked() {
-                self.params.yaw_deg = 0.0;
-                self.params.pitch_deg = 0.0;
-                self.params.roll_deg = 0.0;
-            }
-
-            ui.separator();
-            ui.heading(s.sec_ambi_spatial_fx);
-            ui.checkbox(&mut self.params.ambi_focus_enabled, s.chk_ambi_focus);
-            if self.params.ambi_focus_enabled {
-                let col = egui::Color32::from_rgb(56, 235, 140);
-                ui.columns(3, |cols| {
-                    let az_txt = format!("{:+.0}°", self.params.ambi_focus_az_deg);
-                    Self::draw_fl_knob(
-                        &mut cols[0],
-                        "AZ",
-                        s.sld_ambi_az,
-                        &mut self.params.ambi_focus_az_deg,
-                        -180.0,
-                        180.0,
-                        0.0,
-                        false,
-                        true,
-                        32.0,
-                        col,
-                        az_txt,
-                    );
-                    let el_txt = format!("{:+.0}°", self.params.ambi_focus_el_deg);
-                    Self::draw_fl_knob(
-                        &mut cols[1],
-                        "EL",
-                        s.sld_ambi_el,
-                        &mut self.params.ambi_focus_el_deg,
-                        -90.0,
-                        90.0,
-                        0.0,
-                        false,
-                        true,
-                        32.0,
-                        col,
-                        el_txt,
-                    );
-                    let amt_txt = format!("{:.0}%", self.params.ambi_focus_amount * 100.0);
-                    Self::draw_fl_knob(
-                        &mut cols[2],
-                        "FOCUS",
-                        s.sld_ambi_focus_amt,
-                        &mut self.params.ambi_focus_amount,
-                        0.0,
-                        1.0,
-                        0.55,
-                        false,
-                        false,
-                        32.0,
-                        col,
-                        amt_txt,
-                    );
-                });
-            }
-            ui.checkbox(&mut self.params.ambi_null_enabled, s.chk_ambi_null);
-            if self.params.ambi_null_enabled {
-                let col = egui::Color32::from_rgb(255, 85, 95);
-                ui.columns(3, |cols| {
-                    let az_txt = format!("{:+.0}°", self.params.ambi_null_az_deg);
-                    Self::draw_fl_knob(
-                        &mut cols[0],
-                        "AZ",
-                        s.sld_ambi_az,
-                        &mut self.params.ambi_null_az_deg,
-                        -180.0,
-                        180.0,
-                        180.0,
-                        false,
-                        true,
-                        32.0,
-                        col,
-                        az_txt,
-                    );
-                    let el_txt = format!("{:+.0}°", self.params.ambi_null_el_deg);
-                    Self::draw_fl_knob(
-                        &mut cols[1],
-                        "EL",
-                        s.sld_ambi_el,
-                        &mut self.params.ambi_null_el_deg,
-                        -90.0,
-                        90.0,
-                        0.0,
-                        false,
-                        true,
-                        32.0,
-                        col,
-                        el_txt,
-                    );
-                    let dep_txt = format!("{:.0}%", self.params.ambi_null_depth * 100.0);
-                    Self::draw_fl_knob(
-                        &mut cols[2],
-                        "NULL",
-                        s.sld_ambi_null_depth,
-                        &mut self.params.ambi_null_depth,
-                        0.0,
-                        1.0,
-                        0.85,
-                        false,
-                        false,
-                        32.0,
-                        col,
-                        dep_txt,
-                    );
-                });
-            }
-            ui.add_space(4.0);
-            ui.columns(2, |cols| {
-                let z_txt = format!("{:.0}%", self.params.ambi_z_suppress * 100.0);
-                Self::draw_fl_knob(
-                    &mut cols[0],
-                    "Z-CUT",
-                    s.sld_ambi_z_suppress,
-                    &mut self.params.ambi_z_suppress,
-                    0.0,
-                    1.0,
-                    0.0,
-                    false,
-                    false,
-                    32.0,
-                    egui::Color32::from_rgb(100, 175, 255),
-                    z_txt,
-                );
-                let dir_txt = format!("{:.2}x", self.params.ambi_vector_gain);
-                Self::draw_fl_knob(
-                    &mut cols[1],
-                    "DIR",
-                    s.sld_ambi_vec_gain,
-                    &mut self.params.ambi_vector_gain,
-                    0.5,
-                    1.8,
-                    1.0,
-                    false,
-                    true,
-                    32.0,
-                    egui::Color32::from_rgb(245, 200, 85),
-                    dir_txt,
-                );
             });
+            if !self.core_collapsed[0] {
+                egui::ComboBox::from_label(s.lbl_mount)
+                    .selected_text(lang.mount_label(self.params.mount))
+                    .width(combo_w)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            MountOrientation::Upright,
+                            MountOrientation::Inverted,
+                            MountOrientation::EndFire,
+                        ] {
+                            ui.selectable_value(&mut self.params.mount, m, lang.mount_label(m));
+                        }
+                    });
 
-            ui.separator();
-            ui.heading(s.sec_decoder);
-            egui::ComboBox::from_label(s.lbl_mode)
-                .selected_text(lang.decode_mode_label(self.params.decode_mode))
-                .width(combo_w)
-                .truncate()
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        DecodeMode::XYCardioid,
-                        DecodeMode::SpatialFocus,
-                        DecodeMode::MidSide,
-                        DecodeMode::DualVirtual,
-                    ] {
-                        ui.selectable_value(
-                            &mut self.params.decode_mode,
-                            mode,
-                            lang.decode_mode_label(mode),
-                        );
-                    }
-                });
-
-            if self.params.decode_mode != DecodeMode::MidSide {
-                ui.add(
-                    egui::Slider::new(&mut self.params.stereo_angle_deg, 30.0..=180.0)
-                        .text(s.sld_angle),
-                );
-            }
-            if matches!(
-                self.params.decode_mode,
-                DecodeMode::MidSide | DecodeMode::DualVirtual
-            ) {
-                let pat_name = if self.params.directivity < 0.15 {
-                    s.pat_omni
-                } else if self.params.directivity < 0.58 {
-                    s.pat_cardioid
-                } else if self.params.directivity < 0.85 {
-                    s.pat_supercardioid
-                } else {
-                    s.pat_figure8
-                };
-                ui.add(egui::Slider::new(&mut self.params.directivity, 0.0..=1.0).text(pat_name));
-                if self.params.decode_mode == DecodeMode::DualVirtual
-                    && self.params.stereo_angle_deg > 155.0
-                    && self.params.directivity > 0.85
-                {
-                    ui.label(
-                        egui::RichText::new(s.hint_figure8_180)
-                            .small()
-                            .color(egui::Color32::from_rgb(245, 190, 80)),
-                    );
+                ui.add(egui::Slider::new(&mut self.params.yaw_deg, -180.0..=180.0).text(s.sld_yaw));
+                ui.add(egui::Slider::new(&mut self.params.pitch_deg, -90.0..=90.0).text(s.sld_pitch));
+                ui.add(egui::Slider::new(&mut self.params.roll_deg, -180.0..=180.0).text(s.sld_roll));
+                if ui.button(s.btn_reset_orientation).clicked() {
+                    self.params.yaw_deg = 0.0;
+                    self.params.pitch_deg = 0.0;
+                    self.params.roll_deg = 0.0;
                 }
             }
 
-            let width_label = if self.params.decode_mode == DecodeMode::SpatialFocus {
-                s.sld_focus
-            } else {
-                s.sld_width
-            };
-            ui.add(
-                egui::Slider::new(&mut self.params.stereo_width, 0.5..=2.5).text(width_label),
-            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.heading(s.sec_ambi_spatial_fx);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    Self::draw_fx_collapse_btn(ui, &mut self.core_collapsed[1]);
+                });
+            });
+            if !self.core_collapsed[1] {
+                ui.checkbox(&mut self.params.ambi_focus_enabled, s.chk_ambi_focus);
+                if self.params.ambi_focus_enabled {
+                    let col = egui::Color32::from_rgb(56, 235, 140);
+                    ui.columns(3, |cols| {
+                        let az_txt = format!("{:+.0}°", self.params.ambi_focus_az_deg);
+                        Self::draw_fl_knob(
+                            &mut cols[0],
+                            "AZ",
+                            s.sld_ambi_az,
+                            &mut self.params.ambi_focus_az_deg,
+                            -180.0,
+                            180.0,
+                            0.0,
+                            false,
+                            true,
+                            32.0,
+                            col,
+                            az_txt,
+                        );
+                        let el_txt = format!("{:+.0}°", self.params.ambi_focus_el_deg);
+                        Self::draw_fl_knob(
+                            &mut cols[1],
+                            "EL",
+                            s.sld_ambi_el,
+                            &mut self.params.ambi_focus_el_deg,
+                            -90.0,
+                            90.0,
+                            0.0,
+                            false,
+                            true,
+                            32.0,
+                            col,
+                            el_txt,
+                        );
+                        let amt_txt = format!("{:.0}%", self.params.ambi_focus_amount * 100.0);
+                        Self::draw_fl_knob(
+                            &mut cols[2],
+                            "FOCUS",
+                            s.sld_ambi_focus_amt,
+                            &mut self.params.ambi_focus_amount,
+                            0.0,
+                            1.0,
+                            0.55,
+                            false,
+                            false,
+                            32.0,
+                            col,
+                            amt_txt,
+                        );
+                    });
+                }
+                ui.checkbox(&mut self.params.ambi_null_enabled, s.chk_ambi_null);
+                if self.params.ambi_null_enabled {
+                    let col = egui::Color32::from_rgb(255, 85, 95);
+                    ui.columns(3, |cols| {
+                        let az_txt = format!("{:+.0}°", self.params.ambi_null_az_deg);
+                        Self::draw_fl_knob(
+                            &mut cols[0],
+                            "AZ",
+                            s.sld_ambi_az,
+                            &mut self.params.ambi_null_az_deg,
+                            -180.0,
+                            180.0,
+                            180.0,
+                            false,
+                            true,
+                            32.0,
+                            col,
+                            az_txt,
+                        );
+                        let el_txt = format!("{:+.0}°", self.params.ambi_null_el_deg);
+                        Self::draw_fl_knob(
+                            &mut cols[1],
+                            "EL",
+                            s.sld_ambi_el,
+                            &mut self.params.ambi_null_el_deg,
+                            -90.0,
+                            90.0,
+                            0.0,
+                            false,
+                            true,
+                            32.0,
+                            col,
+                            el_txt,
+                        );
+                        let dep_txt = format!("{:.0}%", self.params.ambi_null_depth * 100.0);
+                        Self::draw_fl_knob(
+                            &mut cols[2],
+                            "NULL",
+                            s.sld_ambi_null_depth,
+                            &mut self.params.ambi_null_depth,
+                            0.0,
+                            1.0,
+                            0.85,
+                            false,
+                            false,
+                            32.0,
+                            col,
+                            dep_txt,
+                        );
+                    });
+                }
+                ui.add_space(4.0);
+                ui.columns(2, |cols| {
+                    let z_txt = format!("{:.0}%", self.params.ambi_z_suppress * 100.0);
+                    Self::draw_fl_knob(
+                        &mut cols[0],
+                        "Z-CUT",
+                        s.sld_ambi_z_suppress,
+                        &mut self.params.ambi_z_suppress,
+                        0.0,
+                        1.0,
+                        0.0,
+                        false,
+                        false,
+                        32.0,
+                        egui::Color32::from_rgb(100, 175, 255),
+                        z_txt,
+                    );
+                    let dir_txt = format!("{:.2}x", self.params.ambi_vector_gain);
+                    Self::draw_fl_knob(
+                        &mut cols[1],
+                        "DIR",
+                        s.sld_ambi_vec_gain,
+                        &mut self.params.ambi_vector_gain,
+                        0.5,
+                        1.8,
+                        1.0,
+                        false,
+                        true,
+                        32.0,
+                        egui::Color32::from_rgb(245, 200, 85),
+                        dir_txt,
+                    );
+                });
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.heading(s.sec_decoder);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    Self::draw_fx_collapse_btn(ui, &mut self.core_collapsed[2]);
+                });
+            });
+            if !self.core_collapsed[2] {
+                egui::ComboBox::from_label(s.lbl_mode)
+                    .selected_text(lang.decode_mode_label(self.params.decode_mode))
+                    .width(combo_w)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            DecodeMode::XYCardioid,
+                            DecodeMode::SpatialFocus,
+                            DecodeMode::MidSide,
+                            DecodeMode::DualVirtual,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.params.decode_mode,
+                                mode,
+                                lang.decode_mode_label(mode),
+                            );
+                        }
+                    });
+
+                if self.params.decode_mode != DecodeMode::MidSide {
+                    ui.add(
+                        egui::Slider::new(&mut self.params.stereo_angle_deg, 30.0..=180.0)
+                            .text(s.sld_angle),
+                    );
+                }
+                if matches!(
+                    self.params.decode_mode,
+                    DecodeMode::MidSide | DecodeMode::DualVirtual
+                ) {
+                    let pat_name = if self.params.directivity < 0.15 {
+                        s.pat_omni
+                    } else if self.params.directivity < 0.58 {
+                        s.pat_cardioid
+                    } else if self.params.directivity < 0.85 {
+                        s.pat_supercardioid
+                    } else {
+                        s.pat_figure8
+                    };
+                    ui.add(
+                        egui::Slider::new(&mut self.params.directivity, 0.0..=1.0).text(pat_name),
+                    );
+                    if self.params.decode_mode == DecodeMode::DualVirtual
+                        && self.params.stereo_angle_deg > 155.0
+                        && self.params.directivity > 0.85
+                    {
+                        ui.label(
+                            egui::RichText::new(s.hint_figure8_180)
+                                .small()
+                                .color(egui::Color32::from_rgb(245, 190, 80)),
+                        );
+                    }
+                }
+
+                let width_label = if self.params.decode_mode == DecodeMode::SpatialFocus {
+                    s.sld_focus
+                } else {
+                    s.sld_width
+                };
+                ui.add(
+                    egui::Slider::new(&mut self.params.stereo_width, 0.5..=2.5).text(width_label),
+                );
+            }
         }
 
         ui.separator();
-        ui.heading(s.sec_output_trim);
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.params.hpf_enabled, s.chk_hpf);
-            ui.checkbox(&mut self.params.muted, s.chk_mute);
+            ui.heading(s.sec_output_trim);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                Self::draw_fx_collapse_btn(ui, &mut self.core_collapsed[3]);
+            });
         });
-        ui.add(
-            egui::Slider::new(&mut self.params.output_gain_db, -24.0..=24.0)
-                .text(s.sld_output_gain),
+        if !self.core_collapsed[3] {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.params.hpf_enabled, s.chk_hpf);
+                ui.checkbox(&mut self.params.muted, s.chk_mute);
+            });
+            ui.add(
+                egui::Slider::new(&mut self.params.output_gain_db, -24.0..=24.0)
+                    .text(s.sld_output_gain),
+            );
+
+            ui.collapsing(s.grp_capsule_trim, |ui| {
+                for i in 0..4 {
+                    ui.add(
+                        egui::Slider::new(&mut self.params.channel_trim_db[i], -12.0..=12.0)
+                            .text(CAPSULE_LABELS[i]),
+                    );
+                }
+                if ui.button(s.btn_reset_trim).clicked() {
+                    self.params.channel_trim_db = [0.0; 4];
+                }
+            });
+        }
+
+        // Mono -> Binaural Virtual Stereo Stage (draggable Ears & Mic Source canvas)
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.heading(s.sec_mono_binaural);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                Self::draw_fx_collapse_btn(ui, &mut self.core_collapsed[4]);
+            });
+        });
+        if !self.core_collapsed[4] {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.params.mono_spatial_enabled, s.chk_mono_binaural);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(s.btn_reset_stage).clicked() {
+                        self.params.mono_src_x = 0.75;
+                        self.params.mono_src_y = 0.0;
+                        self.params.mono_head_x = 0.0;
+                        self.params.mono_head_y = 0.0;
+                        self.params.mono_head_yaw_deg = 0.0;
+                        self.params.mono_ear_spacing_m = 0.18;
+                        self.params.mono_room_amount = 0.20;
+                    }
+                });
+            });
+            if self.params.mono_spatial_enabled && !self.show_3d {
+                ui.label(
+                    egui::RichText::new(s.mono_binaural_hint)
+                        .small()
+                        .color(egui::Color32::from_gray(145)),
+                );
+                ui.add_space(4.0);
+                let w = ui.available_width().clamp(210.0, 320.0);
+                let h = (w * 0.86).clamp(185.0, 245.0);
+                self.draw_mono_binaural_canvas(ui, egui::vec2(w, h));
+            }
+            ui.add_space(4.0);
+            ui.columns(3, |cols| {
+                let yaw_txt = format!("{:+.0}°", self.params.mono_head_yaw_deg);
+                Self::draw_fl_knob(
+                    &mut cols[0],
+                    "YAW",
+                    s.sld_mono_yaw,
+                    &mut self.params.mono_head_yaw_deg,
+                    -180.0,
+                    180.0,
+                    0.0,
+                    false,
+                    true,
+                    32.0,
+                    egui::Color32::from_rgb(95, 220, 245),
+                    yaw_txt,
+                );
+                let mut ear_cm = self.params.mono_ear_spacing_m * 100.0;
+                let ear_txt = format!("{:.0}cm", ear_cm);
+                Self::draw_fl_knob(
+                    &mut cols[1],
+                    "EARS",
+                    s.sld_mono_ears,
+                    &mut ear_cm,
+                    10.0,
+                    36.0,
+                    18.0,
+                    false,
+                    false,
+                    32.0,
+                    egui::Color32::from_rgb(245, 130, 210),
+                    ear_txt,
+                );
+                self.params.mono_ear_spacing_m = (ear_cm * 0.01).clamp(0.10, 0.36);
+
+                let room_txt = format!("{:.0}%", self.params.mono_room_amount * 100.0);
+                Self::draw_fl_knob(
+                    &mut cols[2],
+                    "ROOM",
+                    s.sld_mono_room,
+                    &mut self.params.mono_room_amount,
+                    0.0,
+                    1.0,
+                    0.20,
+                    false,
+                    false,
+                    32.0,
+                    egui::Color32::from_rgb(255, 185, 80),
+                    room_txt,
+                );
+            });
+        }
+    }
+
+    /// Interactive 2D top-down acoustic stage for Mono -> Binaural stereo spatialization.
+    /// Drag the Mic source, Listener Head, or Left/Right Ears directly on the canvas.
+    fn draw_mono_binaural_canvas(&mut self, ui: &mut egui::Ui, desired_size: egui::Vec2) {
+        use crate::dsp::binaural::{compute_binaural_geometry, BinauralParams};
+
+        let size = egui::vec2(desired_size.x.max(180.0), desired_size.y.max(160.0));
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+
+        // Dark studio stage canvas in Dark Mode; FL Studio soft slate-gray in Light Mode
+        let dark = ui.visuals().dark_mode;
+        painter.rect_filled(
+            rect,
+            6.0,
+            if dark {
+                egui::Color32::from_rgb(13, 16, 22)
+            } else {
+                egui::Color32::from_rgb(56, 63, 74)
+            },
+        );
+        painter.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(
+                1.0_f32,
+                if self.params.mono_spatial_enabled {
+                    egui::Color32::from_rgb(65, 165, 195)
+                } else if dark {
+                    egui::Color32::from_gray(46)
+                } else {
+                    egui::Color32::from_rgb(145, 154, 168)
+                },
+            ),
+            egui::StrokeKind::Inside,
         );
 
-        ui.collapsing(s.grp_capsule_trim, |ui| {
-            for i in 0..4 {
-                ui.add(
-                    egui::Slider::new(&mut self.params.channel_trim_db[i], -12.0..=12.0)
-                        .text(CAPSULE_LABELS[i]),
-                );
+        let center = rect.center();
+        let stage_radius_m = 2.0_f32;
+        let px_per_m = (rect.width().min(rect.height()) * 0.44) / stage_radius_m;
+
+        // Acoustic (+X Front = screen Up, +Y Left = screen Left) <-> Canvas Pos
+        let world_to_screen = |wx: f32, wy: f32| -> egui::Pos2 {
+            egui::pos2(center.x - wy * px_per_m, center.y - wx * px_per_m)
+        };
+        let screen_to_world = |p: egui::Pos2| -> (f32, f32) {
+            let wx = (center.y - p.y) / px_per_m;
+            let wy = (center.x - p.x) / px_per_m;
+            (wx, wy)
+        };
+
+        // Concentric distance rings (0.5 m, 1.0 m, 1.5 m, 2.0 m)
+        for r_m in [0.5_f32, 1.0, 1.5, 2.0] {
+            painter.circle_stroke(
+                center,
+                r_m * px_per_m,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(85, 100, 125, 38)),
+            );
+        }
+        // Subtle crosshair axes
+        painter.line_segment(
+            [egui::pos2(rect.left() + 6.0, center.y), egui::pos2(rect.right() - 6.0, center.y)],
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(85, 100, 125, 32)),
+        );
+        painter.line_segment(
+            [egui::pos2(center.x, rect.top() + 6.0), egui::pos2(center.x, rect.bottom() - 6.0)],
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(85, 100, 125, 32)),
+        );
+        painter.text(
+            egui::pos2(center.x, rect.top() + 4.0),
+            egui::Align2::CENTER_TOP,
+            "FRONT",
+            egui::FontId::monospace(8.5),
+            egui::Color32::from_gray(95),
+        );
+        painter.text(
+            egui::pos2(rect.left() + 6.0, center.y - 2.0),
+            egui::Align2::LEFT_BOTTOM,
+            "L",
+            egui::FontId::monospace(9.0),
+            egui::Color32::from_rgba_unmultiplied(65, 220, 235, 140),
+        );
+        painter.text(
+            egui::pos2(rect.right() - 6.0, center.y - 2.0),
+            egui::Align2::RIGHT_BOTTOM,
+            "R",
+            egui::FontId::monospace(9.0),
+            egui::Color32::from_rgba_unmultiplied(245, 115, 205, 140),
+        );
+
+        let cur_params = BinauralParams {
+            src_x: self.params.mono_src_x,
+            src_y: self.params.mono_src_y,
+            head_x: self.params.mono_head_x,
+            head_y: self.params.mono_head_y,
+            head_yaw_deg: self.params.mono_head_yaw_deg,
+            ear_spacing_m: self.params.mono_ear_spacing_m,
+            room_amount: self.params.mono_room_amount,
+        };
+        let geo = compute_binaural_geometry(cur_params);
+
+        let head_pos = world_to_screen(self.params.mono_head_x, self.params.mono_head_y);
+        let src_pos = world_to_screen(self.params.mono_src_x, self.params.mono_src_y);
+        // Scale ear visual handles slightly for easy grabbing while preserving exact orientation & ratio
+        let ear_vis_scale = 2.4_f32;
+        let ear_l_vis = world_to_screen(
+            self.params.mono_head_x + (geo.ear_l[0] - self.params.mono_head_x) * ear_vis_scale,
+            self.params.mono_head_y + (geo.ear_l[1] - self.params.mono_head_y) * ear_vis_scale,
+        );
+        let ear_r_vis = world_to_screen(
+            self.params.mono_head_x + (geo.ear_r[0] - self.params.mono_head_x) * ear_vis_scale,
+            self.params.mono_head_y + (geo.ear_r[1] - self.params.mono_head_y) * ear_vis_scale,
+        );
+
+        // Hit-testing & live dragging: 0=Mic Source, 1=Head, 2=Left Ear, 3=Right Ear
+        if resp.drag_started() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let d_src = p.distance(src_pos);
+                let d_el = p.distance(ear_l_vis);
+                let d_er = p.distance(ear_r_vis);
+                let d_head = p.distance(head_pos);
+                if d_src <= 18.0 {
+                    self.dragging_stage_item = Some(0);
+                } else if d_el <= 13.0 {
+                    self.dragging_stage_item = Some(2);
+                } else if d_er <= 13.0 {
+                    self.dragging_stage_item = Some(3);
+                } else if d_head <= 22.0 {
+                    self.dragging_stage_item = Some(1);
+                } else {
+                    // Clicking empty space moves the Mic source directly there
+                    self.dragging_stage_item = Some(0);
+                }
             }
-            if ui.button(s.btn_reset_trim).clicked() {
-                self.params.channel_trim_db = [0.0; 4];
+        }
+        if resp.dragged() || resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (wx, wy) = screen_to_world(p);
+                let target = self.dragging_stage_item.unwrap_or(0);
+                match target {
+                    0 => {
+                        self.params.mono_src_x = wx.clamp(-2.2, 2.2);
+                        self.params.mono_src_y = wy.clamp(-2.2, 2.2);
+                    }
+                    1 => {
+                        self.params.mono_head_x = wx.clamp(-1.4, 1.4);
+                        self.params.mono_head_y = wy.clamp(-1.4, 1.4);
+                    }
+                    2 | 3 => {
+                        // Dragging Left or Right Ear rotates head yaw and adjusts ear spacing
+                        let dx = wx - self.params.mono_head_x;
+                        let dy = wy - self.params.mono_head_y;
+                        let dist_vis = dx.hypot(dy);
+                        if dist_vis > 0.05 {
+                            // Left ear direction is (-sin(yaw), cos(yaw)), so yaw = atan2(-dx, dy)
+                            let (lx, ly) = if target == 2 { (dx, dy) } else { (-dx, -dy) };
+                            self.params.mono_head_yaw_deg = (-lx).atan2(ly).to_degrees();
+                            let spacing = (dist_vis / ear_vis_scale) * 2.0;
+                            self.params.mono_ear_spacing_m = spacing.clamp(0.10, 0.36);
+                        }
+                    }
+                    _ => {}
+                }
             }
+        }
+        if resp.drag_stopped() {
+            self.dragging_stage_item = None;
+        }
+
+        // Recompute visual positions after drag for zero-lag rendering
+        let geo = compute_binaural_geometry(BinauralParams {
+            src_x: self.params.mono_src_x,
+            src_y: self.params.mono_src_y,
+            head_x: self.params.mono_head_x,
+            head_y: self.params.mono_head_y,
+            head_yaw_deg: self.params.mono_head_yaw_deg,
+            ear_spacing_m: self.params.mono_ear_spacing_m,
+            room_amount: self.params.mono_room_amount,
         });
+        let head_pos = world_to_screen(self.params.mono_head_x, self.params.mono_head_y);
+        let src_pos = world_to_screen(self.params.mono_src_x, self.params.mono_src_y);
+        let ear_l_vis = world_to_screen(
+            self.params.mono_head_x + (geo.ear_l[0] - self.params.mono_head_x) * ear_vis_scale,
+            self.params.mono_head_y + (geo.ear_l[1] - self.params.mono_head_y) * ear_vis_scale,
+        );
+        let ear_r_vis = world_to_screen(
+            self.params.mono_head_x + (geo.ear_r[0] - self.params.mono_head_x) * ear_vis_scale,
+            self.params.mono_head_y + (geo.ear_r[1] - self.params.mono_head_y) * ear_vis_scale,
+        );
+
+        let cyan = egui::Color32::from_rgb(65, 220, 235);
+        let magenta = egui::Color32::from_rgb(245, 115, 205);
+        let mic_col = egui::Color32::from_rgb(255, 200, 75);
+
+        // Acoustic rays from Mic Source -> Left Ear & Right Ear
+        painter.line_segment(
+            [src_pos, ear_l_vis],
+            egui::Stroke::new(1.3_f32, egui::Color32::from_rgba_unmultiplied(65, 220, 235, 125)),
+        );
+        painter.line_segment(
+            [src_pos, ear_r_vis],
+            egui::Stroke::new(1.3_f32, egui::Color32::from_rgba_unmultiplied(245, 115, 205, 125)),
+        );
+
+        // Interaural axis bar connecting Left & Right ears
+        painter.line_segment(
+            [ear_l_vis, ear_r_vis],
+            egui::Stroke::new(2.0_f32, egui::Color32::from_gray(95)),
+        );
+
+        // Listener Head circle + forward nose indicator
+        let head_r = (ear_l_vis.distance(head_pos) * 0.72).clamp(11.0, 20.0);
+        let yaw_rad = self.params.mono_head_yaw_deg.to_radians();
+        let nose_tip = world_to_screen(
+            self.params.mono_head_x + yaw_rad.cos() * (self.params.mono_ear_spacing_m * 1.65),
+            self.params.mono_head_y + yaw_rad.sin() * (self.params.mono_ear_spacing_m * 1.65),
+        );
+        painter.line_segment(
+            [head_pos, nose_tip],
+            egui::Stroke::new(2.2_f32, egui::Color32::from_rgb(180, 215, 240)),
+        );
+        painter.circle_filled(head_pos, head_r, egui::Color32::from_rgb(34, 40, 52));
+        painter.circle_stroke(
+            head_pos,
+            head_r,
+            egui::Stroke::new(1.6_f32, egui::Color32::from_gray(165)),
+        );
+
+        // Left Ear (Cyan) & Right Ear (Magenta) draggable handles
+        painter.circle_filled(ear_l_vis, 7.0, cyan);
+        painter.circle_stroke(ear_l_vis, 7.0, egui::Stroke::new(1.2_f32, egui::Color32::WHITE));
+        painter.text(
+            ear_l_vis,
+            egui::Align2::CENTER_CENTER,
+            "L",
+            egui::FontId::monospace(9.0),
+            egui::Color32::from_rgb(12, 16, 22),
+        );
+
+        painter.circle_filled(ear_r_vis, 7.0, magenta);
+        painter.circle_stroke(ear_r_vis, 7.0, egui::Stroke::new(1.2_f32, egui::Color32::WHITE));
+        painter.text(
+            ear_r_vis,
+            egui::Align2::CENTER_CENTER,
+            "R",
+            egui::FontId::monospace(9.0),
+            egui::Color32::from_rgb(12, 16, 22),
+        );
+
+        // Sound Source (Mic) with concentric wave glow
+        painter.circle_stroke(
+            src_pos,
+            16.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 200, 75, 55)),
+        );
+        painter.circle_stroke(
+            src_pos,
+            11.5,
+            egui::Stroke::new(1.2_f32, egui::Color32::from_rgba_unmultiplied(255, 200, 75, 110)),
+        );
+        painter.circle_filled(src_pos, 7.5, mic_col);
+        painter.circle_stroke(src_pos, 7.5, egui::Stroke::new(1.2_f32, egui::Color32::WHITE));
+        painter.text(
+            egui::pos2(src_pos.x, src_pos.y - 12.0),
+            egui::Align2::CENTER_BOTTOM,
+            "MIC",
+            egui::FontId::monospace(9.0),
+            mic_col,
+        );
+
+        // Live psychoacoustic ITD & ILD readout at bottom of canvas
+        painter.text(
+            egui::pos2(rect.left() + 6.0, rect.bottom() - 4.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("ITD {:+.2}ms", geo.itd_ms),
+            egui::FontId::monospace(9.5),
+            egui::Color32::from_gray(165),
+        );
+        painter.text(
+            egui::pos2(rect.right() - 6.0, rect.bottom() - 4.0),
+            egui::Align2::RIGHT_BOTTOM,
+            format!("ILD {:+.1}dB", geo.ild_db),
+            egui::FontId::monospace(9.5),
+            egui::Color32::from_gray(165),
+        );
     }
 
     fn format_freq_hz(hz: f32) -> String {
@@ -1611,13 +4207,18 @@ impl AmbisonicApp {
             }
         };
 
+        let dark = ui.visuals().dark_mode;
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(
                 egui::RichText::new(label)
                     .size(10.0)
                     .strong()
-                    .color(egui::Color32::from_gray(175)),
+                    .color(if dark {
+                        egui::Color32::from_gray(175)
+                    } else {
+                        egui::Color32::from_gray(65)
+                    }),
             );
 
             let (rect, response) =
@@ -1767,8 +4368,10 @@ impl AmbisonicApp {
 
             let readout_col = if active {
                 accent
-            } else {
+            } else if dark {
                 egui::Color32::from_gray(165)
+            } else {
+                egui::Color32::from_gray(65)
             };
             ui.label(
                 egui::RichText::new(&value_text)
@@ -1783,11 +4386,75 @@ impl AmbisonicApp {
         });
     }
 
+    /// Vector-drawn chevron collapse button (never relies on system Unicode triangle glyphs).
     fn draw_fx_collapse_btn(ui: &mut egui::Ui, collapsed: &mut bool) {
-        let icon = if *collapsed { "▸" } else { "▾" };
-        if ui.small_button(icon).clicked() {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
             *collapsed = !*collapsed;
         }
+        let painter = ui.painter_at(rect);
+        let dark = ui.visuals().dark_mode;
+        let fill = if dark {
+            if resp.hovered() {
+                egui::Color32::from_rgb(52, 58, 70)
+            } else {
+                egui::Color32::from_rgb(34, 38, 46)
+            }
+        } else if resp.hovered() {
+            egui::Color32::from_rgb(208, 214, 224)
+        } else {
+            egui::Color32::from_rgb(226, 230, 236)
+        };
+        painter.rect_filled(rect, 3.0, fill);
+        painter.rect_stroke(
+            rect,
+            3.0,
+            egui::Stroke::new(
+                1.0_f32,
+                if dark {
+                    egui::Color32::from_gray(64)
+                } else {
+                    egui::Color32::from_gray(170)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let c = rect.center();
+        let arrow_col = if dark {
+            if resp.hovered() {
+                egui::Color32::from_gray(235)
+            } else {
+                egui::Color32::from_gray(175)
+            }
+        } else if resp.hovered() {
+            egui::Color32::from_gray(25)
+        } else {
+            egui::Color32::from_gray(75)
+        };
+        let pts = if *collapsed {
+            // Right-pointing vector triangle `>`
+            vec![
+                egui::pos2(c.x - 2.5, c.y - 4.0),
+                egui::pos2(c.x + 3.5, c.y),
+                egui::pos2(c.x - 2.5, c.y + 4.0),
+            ]
+        } else {
+            // Down-pointing vector triangle `v`
+            vec![
+                egui::pos2(c.x - 4.0, c.y - 2.0),
+                egui::pos2(c.x + 4.0, c.y - 2.0),
+                egui::pos2(c.x, c.y + 3.5),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            pts,
+            arrow_col,
+            egui::Stroke::NONE,
+        ));
     }
 
     fn draw_fx_denoise_card(&mut self, ui: &mut egui::Ui) {
@@ -1816,29 +4483,69 @@ impl AmbisonicApp {
                 }
             });
             if self.params.denoise_enabled && !self.fx_collapsed[0] {
+                let dark = ui.visuals().dark_mode;
                 let status = self.telemetry.denoise_status;
                 let (status_text, status_color) = if status == 1 {
                     (
                         s.denoise_status_waiting.to_string(),
-                        egui::Color32::from_rgb(255, 205, 85),
+                        if dark {
+                            egui::Color32::from_rgb(255, 205, 85)
+                        } else {
+                            egui::Color32::from_rgb(185, 110, 10)
+                        },
                     )
                 } else if (2..=100).contains(&status) {
                     (
                         format!("{} {}%", s.denoise_status_learning, status),
-                        egui::Color32::from_rgb(75, 220, 240),
+                        if dark {
+                            egui::Color32::from_rgb(75, 220, 240)
+                        } else {
+                            egui::Color32::from_rgb(12, 115, 185)
+                        },
                     )
                 } else if status >= 101 {
                     (
                         s.denoise_status_ready.to_string(),
-                        egui::Color32::from_rgb(105, 225, 145),
+                        if dark {
+                            egui::Color32::from_rgb(105, 225, 145)
+                        } else {
+                            egui::Color32::from_rgb(18, 138, 68)
+                        },
                     )
                 } else {
                     (
                         s.denoise_status_unlearned.to_string(),
-                        egui::Color32::from_rgb(245, 195, 80),
+                        if dark {
+                            egui::Color32::from_rgb(245, 195, 80)
+                        } else {
+                            egui::Color32::from_rgb(180, 105, 10)
+                        },
                     )
                 };
-                ui.label(egui::RichText::new(status_text).small().color(status_color));
+                ui.horizontal(|ui| {
+                    if status >= 101 {
+                        // Crisp vector-drawn green checkmark (avoids missing Unicode glyph boxes)
+                        let (ck_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        let p = ui.painter_at(ck_rect);
+                        let stroke = egui::Stroke::new(1.8_f32, status_color);
+                        p.line_segment(
+                            [
+                                egui::pos2(ck_rect.left() + 1.5, ck_rect.center().y),
+                                egui::pos2(ck_rect.center().x - 1.0, ck_rect.bottom() - 2.0),
+                            ],
+                            stroke,
+                        );
+                        p.line_segment(
+                            [
+                                egui::pos2(ck_rect.center().x - 1.0, ck_rect.bottom() - 2.0),
+                                egui::pos2(ck_rect.right() - 1.0, ck_rect.top() + 2.0),
+                            ],
+                            stroke,
+                        );
+                    }
+                    ui.label(egui::RichText::new(status_text).small().color(status_color));
+                });
                 ui.add_space(4.0);
                 let col = egui::Color32::from_rgb(70, 215, 245);
                 ui.columns(2, |cols| {
@@ -2990,9 +5697,18 @@ impl AmbisonicApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
 
+            let dark = ui.visuals().dark_mode;
             let painter = ui.painter();
             let track_rect = rect.shrink2(egui::vec2(0.0, 2.0));
-            painter.rect_filled(track_rect, 3.0, egui::Color32::from_gray(32));
+            painter.rect_filled(
+                track_rect,
+                3.0,
+                if dark {
+                    egui::Color32::from_gray(32)
+                } else {
+                    egui::Color32::from_rgb(218, 224, 234)
+                },
+            );
 
             // 1. Live damped level bar
             let visual = meter.level.clamp(0.0, 1.0).sqrt();
@@ -3072,9 +5788,15 @@ impl AmbisonicApp {
                 Self::linear_to_dbfs_str(meter.peak_hold.max(meter.level))
             };
             let readout_color = if active {
-                egui::Color32::from_rgb(255, 212, 92)
-            } else {
+                if dark {
+                    egui::Color32::from_rgb(255, 212, 92)
+                } else {
+                    egui::Color32::from_rgb(190, 105, 10)
+                }
+            } else if dark {
                 egui::Color32::from_gray(180)
+            } else {
+                egui::Color32::from_gray(55)
             };
             ui.label(
                 egui::RichText::new(readout)
@@ -3084,6 +5806,37 @@ impl AmbisonicApp {
             );
         });
     }
+    /// VS Code-style flat, borderless top-bar menu button with subtle rounded hover/active highlight.
+    fn vscode_menu_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+        let dark = ui.visuals().dark_mode;
+        let text_col = if active {
+            if dark {
+                egui::Color32::from_rgb(135, 225, 255)
+            } else {
+                egui::Color32::from_rgb(14, 105, 185)
+            }
+        } else if dark {
+            egui::Color32::from_gray(215)
+        } else {
+            egui::Color32::from_gray(38)
+        };
+        let fill = if active {
+            if dark {
+                egui::Color32::from_rgba_unmultiplied(70, 170, 230, 38)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(25, 130, 220, 36)
+            }
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        ui.add(
+            egui::Button::new(egui::RichText::new(label).size(12.5).color(text_col))
+                .fill(fill)
+                .stroke(egui::Stroke::NONE)
+                .corner_radius(4.0),
+        )
+    }
+
     fn hide_to_tray(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if !self.tray.is_available() {
             return;
@@ -3136,10 +5889,45 @@ impl eframe::App for AmbisonicApp {
         let dt = now.duration_since(self.last_frame_time).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame_time = now;
 
+        // Sync OSC UDP listener & apply any incoming remote control messages (works even in tray!)
+        self.osc.sync(self.osc_enabled, self.osc_port, Some(ctx.clone()));
+        for msg in self.osc.poll_messages() {
+            self.apply_osc_message(&msg);
+        }
+
         // Publish latest DSP parameters atomically for the real-time audio thread.
         self.shared_params.store(&self.params);
         // Keep live per-app Process Loopback capture in sync with UI toggle & selected window.
         self.audio.sync_app_capture(self.params.app_capture_enabled);
+        // Keep Local Music Deck MUL resampling ratio in sync & handle auto-advance.
+        let deck_mul = if self.params.deck_pitch_mode == DeckPitchMode::ResampleMul {
+            2.0_f32.powf(self.params.deck_pitch_semi.clamp(-12.0, 12.0) / 12.0)
+        } else {
+            1.0
+        };
+        self.audio.deck.set_mul_ratio(deck_mul);
+        self.audio
+            .deck
+            .set_loop(self.deck_play_mode == DeckPlayMode::RepeatOne && self.deck_queued_next.is_none());
+        self.deck_ensure_shuffle_next();
+        if self.audio.deck.take_track_ended() {
+            self.deck_advance_on_end();
+        }
+        // Spacebar shortcut for Local Music Deck Play/Pause (ignored while typing in search/text fields)
+        if self.show_deck
+            && !self.hidden_in_tray
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Space))
+        {
+            if self.audio.deck.current_path().is_none() {
+                if let Some(first) = self.deck_tracks.first() {
+                    let p = first.path.clone();
+                    self.audio.deck.load_and_play(p);
+                }
+            } else {
+                self.audio.deck.toggle_play_pause();
+            }
+        }
 
         // When hidden in tray, skip all UI/3D work and only poll audio stream health slowly.
         if self.hidden_in_tray {
@@ -3158,33 +5946,18 @@ impl eframe::App for AmbisonicApp {
         let raw_spectrum: [f32; SPECTRUM_BANDS];
         let raw_mic_spectrum: [f32; SPECTRUM_BANDS];
 
+        let deck_animating = self.show_deck && self.audio.deck.is_playing();
         let repaint_interval = if self.show_3d {
             Duration::from_millis(12)
+        } else if deck_animating {
+            // Smooth ~60 Hz scrolling for VirtualDJ RGB waveform
+            Duration::from_millis(16)
         } else {
             // Low-power meter-only refresh (~30 Hz) when 3D view is disabled
             Duration::from_millis(33)
         };
 
-        if self.demo_mode {
-            let t = self.start_time.elapsed().as_secs_f32();
-            let demo = simulate_demo_telemetry(t, &self.params);
-            raw_in = demo.input_peaks;
-            raw_out = demo.output_peaks;
-            self.telemetry.doa_dir = demo.doa_dir;
-            self.telemetry.doa_strength = demo.doa_strength;
-            let mut spec = [0.0_f32; SPECTRUM_BANDS];
-            for (i, slot) in spec.iter_mut().enumerate() {
-                let frac = i as f32 / (SPECTRUM_BANDS - 1) as f32;
-                let formant1 = (-((frac - 0.28) * 7.0).powi(2)).exp() * 0.72;
-                let formant2 = (-((frac - 0.56) * 8.5).powi(2)).exp() * 0.55;
-                let wave = 0.5 + 0.5 * (t * 3.1 + frac * 11.0).sin();
-                *slot = ((formant1 + formant2) * (0.65 + 0.35 * wave) + 0.08 * (1.0 - frac))
-                    .clamp(0.0, 0.95);
-            }
-            raw_spectrum = spec;
-            raw_mic_spectrum = spec;
-            ctx.request_repaint_after(repaint_interval);
-        } else if self.audio.is_running {
+        if self.audio.is_running {
             self.audio.poll_health(
                 Arc::clone(&self.shared_params),
                 Arc::clone(&self.shared_telemetry),
@@ -3235,12 +6008,25 @@ impl eframe::App for AmbisonicApp {
             raw_out = [0.0; 2];
             raw_spectrum = [0.0; SPECTRUM_BANDS];
             raw_mic_spectrum = [0.0; SPECTRUM_BANDS];
-            self.telemetry.doa_strength *= (-dt / 0.25).exp();
             self.telemetry.buffer_frames = 0;
             self.telemetry.denoise_status = 0;
             self.telemetry.autotune_note_packed = 0;
             self.buf_frames_sum = 0;
             self.buf_frames_samples = 0;
+
+            if self.show_3d && !self.params.mono_spatial_enabled {
+                // Gentle 3D orbital DOA idle animation while audio engine is stopped
+                let t = self.start_time.elapsed().as_secs_f32();
+                let demo = simulate_demo_telemetry(t, &self.params);
+                self.telemetry.doa_dir = demo.doa_dir;
+                self.telemetry.doa_strength = demo.doa_strength;
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else {
+                self.telemetry.doa_strength *= (-dt / 0.25).exp();
+                if deck_animating {
+                    ctx.request_repaint_after(repaint_interval);
+                }
+            }
         }
 
         // Apply FL Studio / SPAN damped ballistics to all 64 spectrum bands + peak-hold envelope
@@ -3290,32 +6076,32 @@ impl eframe::App for AmbisonicApp {
         let diff_alpha = 1.0 - (-dt / 0.16).exp();
         self.lr_diff_db_smooth += (target_diff - self.lr_diff_db_smooth) * diff_alpha;
 
-        // Automatically collapse or expand native window width when toggling 3D display
-        let inner_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
-        if self.show_3d && self.last_show_3d {
-            if let Some(sz) = inner_size {
-                if sz.x > 700.0 {
-                    self.expanded_width = sz.x;
+        // Track native window size & maximized state so next launch restores the exact geometry
+        let (inner_size, is_maximized, is_minimized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect.map(|r| r.size()),
+                vp.maximized.unwrap_or(false),
+                vp.minimized.unwrap_or(false),
+            )
+        });
+        if !is_minimized {
+            self.window_maximized = is_maximized;
+            if !is_maximized {
+                if let Some(sz) = inner_size {
+                    if sz.x >= 360.0 && sz.y >= 540.0 {
+                        self.window_width = sz.x.round();
+                        self.window_height = sz.y.round();
+                    }
                 }
             }
         }
+        // Release offscreen 3D GPU textures when 3D view is turned off, without altering window size
         if self.show_3d != self.last_show_3d {
-            let cur_h = inner_size.map(|s| s.y).unwrap_or(760.0).max(540.0);
-            if self.show_3d {
-                let target_w = self.expanded_width.max(960.0);
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                    target_w, cur_h,
-                )));
-            } else {
-                if let Some(sz) = inner_size {
-                    if sz.x > 700.0 {
-                        self.expanded_width = sz.x;
-                    }
-                }
+            if !self.show_3d {
                 if let Some(render_state) = frame.wgpu_render_state() {
                     Viewport3DResources::release_offscreen(render_state);
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, cur_h)));
             }
             self.last_show_3d = self.show_3d;
         }
@@ -3325,21 +6111,33 @@ impl eframe::App for AmbisonicApp {
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             let avail_w = ui.available_width();
-            if avail_w >= 520.0 {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if avail_w >= 540.0 {
                 ui.horizontal(|ui| {
-                    ui.heading(s.app_title);
-                    if self.show_3d && avail_w >= 960.0 {
-                        ui.separator();
-                        ui.label(s.app_subtitle);
+                    // VS Code-style flat menu bar on the left
+                    if Self::vscode_menu_btn(ui, s.btn_settings, self.show_settings).clicked() {
+                        self.show_settings = !self.show_settings;
                     }
+                    if Self::vscode_menu_btn(ui, s.toggle_3d_view, self.show_3d).clicked() {
+                        self.show_3d = !self.show_3d;
+                    }
+                    if Self::vscode_menu_btn(ui, s.toggle_spectrum, self.show_spectrum).clicked() {
+                        self.show_spectrum = !self.show_spectrum;
+                    }
+                    if Self::vscode_menu_btn(ui, s.toggle_deck, self.show_deck).clicked() {
+                        self.show_deck = !self.show_deck;
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.tray.is_available() && ui.button(s.btn_hide_to_tray).clicked() {
+                        if self.tray.is_available()
+                            && Self::vscode_menu_btn(ui, s.btn_hide_to_tray, false).clicked()
+                        {
                             self.hide_to_tray(ctx, frame);
                         }
                         let prev_lang = self.language;
                         egui::ComboBox::from_id_salt("lang_selector")
                             .selected_text(self.language.display_name())
-                            .width(82.0)
+                            .width(80.0)
                             .show_ui(ui, |ui| {
                                 for candidate in Language::ALL {
                                     ui.selectable_value(
@@ -3352,37 +6150,37 @@ impl eframe::App for AmbisonicApp {
                         if self.language != prev_lang {
                             self.tray.update_language(self.language);
                         }
-                        if self.show_3d {
-                            ui.separator();
-                            ui.checkbox(&mut self.demo_mode, s.toggle_demo_source);
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut self.show_spectrum, s.toggle_spectrum);
-                        ui.separator();
-                        ui.checkbox(&mut self.show_3d, s.toggle_3d_view);
                     });
                 });
             } else {
-                // Compact 2-row header for narrow window widths so controls never overlap the title
+                // Compact 2-row VS Code menu header for narrow window widths
                 ui.horizontal(|ui| {
-                    ui.heading(s.app_title);
+                    if Self::vscode_menu_btn(ui, s.btn_settings, self.show_settings).clicked() {
+                        self.show_settings = !self.show_settings;
+                    }
+                    if Self::vscode_menu_btn(ui, s.toggle_3d_view, self.show_3d).clicked() {
+                        self.show_3d = !self.show_3d;
+                    }
+                    if Self::vscode_menu_btn(ui, s.toggle_spectrum, self.show_spectrum).clicked() {
+                        self.show_spectrum = !self.show_spectrum;
+                    }
+                    if Self::vscode_menu_btn(ui, s.toggle_deck, self.show_deck).clicked() {
+                        self.show_deck = !self.show_deck;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.tray.is_available() && ui.button(s.btn_hide_to_tray).clicked() {
+                        if self.tray.is_available()
+                            && Self::vscode_menu_btn(ui, s.btn_hide_to_tray, false).clicked()
+                        {
                             self.hide_to_tray(ctx, frame);
                         }
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.show_3d, s.toggle_3d_view);
-                    ui.checkbox(&mut self.show_spectrum, s.toggle_spectrum);
-                    if self.show_3d {
-                        ui.checkbox(&mut self.demo_mode, s.toggle_demo_source);
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let prev_lang = self.language;
                         egui::ComboBox::from_id_salt("lang_selector")
                             .selected_text(self.language.display_name())
-                            .width(82.0)
+                            .width(80.0)
                             .show_ui(ui, |ui| {
                                 for candidate in Language::ALL {
                                     ui.selectable_value(
@@ -3401,20 +6199,302 @@ impl eframe::App for AmbisonicApp {
         });
 
         let wide_layout = inner_size.map(|sz| sz.x >= 720.0).unwrap_or(self.show_3d);
+        let has_right_visuals = self.show_deck || self.show_spectrum;
+        let ka_layout = has_right_visuals && inner_size.map(|sz| sz.x >= 860.0).unwrap_or(true);
 
-        egui::TopBottomPanel::bottom("meters_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            if self.show_spectrum {
-                self.draw_spectrum_analyzer(ui);
-                ui.add_space(6.0);
+        // Unified bottom dock ("咔" layout on wide windows: Left Meters | Right Stacked Waveform + RTA)
+        let dock_h = if ka_layout {
+            if self.show_deck && self.show_spectrum {
+                192.0
+            } else {
+                118.0
             }
-            if self.show_3d || wide_layout {
-                ui.columns(2, |cols| {
-                    cols[0].label(egui::RichText::new(s.hdr_input_meters).strong());
-                    for i in 0..4 {
+        } else {
+            0.0
+        };
+
+        let bottom_panel = egui::TopBottomPanel::bottom("meters_bar");
+        let bottom_panel = if ka_layout {
+            bottom_panel.exact_height(dock_h)
+        } else {
+            bottom_panel
+        };
+
+        bottom_panel.show(ctx, |ui| {
+            ui.add_space(4.0);
+            if ka_layout {
+                let avail_w = ui.available_width();
+                let left_w = (avail_w * 0.34).clamp(320.0, 460.0);
+                let right_w = (avail_w - left_w - 14.0).max(360.0);
+                let inner_h = (dock_h - 10.0).max(96.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left ("口"): Input 4ch + Output 2ch Meters & Live Status
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, inner_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(left_w);
+                            let dark_m = ui.visuals().dark_mode;
+                            ui.columns(2, |cols| {
+                                cols[0].label(egui::RichText::new(s.hdr_input_meters).strong());
+                                for i in 0..4 {
+                                    Self::draw_meter_fader(
+                                        &mut cols[0],
+                                        CAPSULE_LABELS[i],
+                                        self.in_meters[i],
+                                        egui::Color32::from_rgb(80, 195, 130),
+                                        &mut self.params.channel_trim_db[i],
+                                        -12.0,
+                                        12.0,
+                                    );
+                                }
+
+                                cols[1].horizontal(|ui| {
+                                    ui.label(egui::RichText::new(s.hdr_output_meters).strong());
+                                    if self.out_meters[0].level > 1e-4
+                                        || self.out_meters[1].level > 1e-4
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "L-R:{:+.1}",
+                                                self.lr_diff_db_smooth
+                                            ))
+                                            .monospace()
+                                            .small()
+                                            .color(if dark_m {
+                                                egui::Color32::from_rgb(245, 220, 110)
+                                            } else {
+                                                egui::Color32::from_rgb(180, 105, 10)
+                                            }),
+                                        );
+                                    }
+                                });
+                                Self::draw_meter_fader(
+                                    &mut cols[1],
+                                    s.lbl_out_l,
+                                    self.out_meters[0],
+                                    egui::Color32::from_rgb(65, 220, 235),
+                                    &mut self.params.output_lr_trim_db[0],
+                                    -24.0,
+                                    12.0,
+                                );
+                                Self::draw_meter_fader(
+                                    &mut cols[1],
+                                    s.lbl_out_r,
+                                    self.out_meters[1],
+                                    egui::Color32::from_rgb(245, 115, 205),
+                                    &mut self.params.output_lr_trim_db[1],
+                                    -24.0,
+                                    12.0,
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(&self.audio.status_message)
+                                    .small()
+                                    .color(if self.audio.is_running {
+                                        if dark_m {
+                                            egui::Color32::from_rgb(110, 225, 150)
+                                        } else {
+                                            egui::Color32::from_rgb(18, 138, 68)
+                                        }
+                                    } else if dark_m {
+                                        egui::Color32::from_gray(170)
+                                    } else {
+                                        egui::Color32::from_gray(80)
+                                    }),
+                            );
+                            if self.audio.is_running {
+                                let sr = self.audio.active_sample_rate.max(1) as f32;
+                                let buf_ms = (self.telemetry.buffer_frames as f32 / sr) * 1000.0;
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: {:5.1} ms ({:4} {}) | {}: {:4} | {}: {:4}",
+                                        s.lbl_buffer,
+                                        buf_ms,
+                                        self.telemetry.buffer_frames,
+                                        s.lbl_frames,
+                                        s.lbl_underruns,
+                                        self.telemetry.underruns,
+                                        s.lbl_overruns,
+                                        self.telemetry.overruns
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(if dark_m {
+                                        egui::Color32::from_gray(155)
+                                    } else {
+                                        egui::Color32::from_gray(75)
+                                    }),
+                                );
+                            }
+                        },
+                    );
+
+                    // Fixed-height vertical divider between Left Meters and Right Visualizers
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, inner_h), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(sep_rect.center().x, sep_rect.top() + 2.0),
+                            egui::pos2(sep_rect.center().x, sep_rect.bottom() - 2.0),
+                        ],
+                        egui::Stroke::new(
+                            1.0_f32,
+                            if ui.visuals().dark_mode {
+                                egui::Color32::from_gray(52)
+                            } else {
+                                egui::Color32::from_gray(195)
+                            },
+                        ),
+                    );
+
+                    // Right ("上 + 下"): Stacked RGB Waveform Deck (top) + 64-Band RTA Spectrum (bottom)
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, inner_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(right_w);
+                            if self.show_deck {
+                                self.draw_deck_waveform_bar(ui);
+                                if self.show_spectrum {
+                                    ui.add_space(4.0);
+                                }
+                            }
+                            if self.show_spectrum {
+                                self.draw_spectrum_analyzer(ui);
+                            }
+                        },
+                    );
+                });
+            } else {
+                // Narrow window or visuals-hidden fallback: clean vertical stack
+                if self.show_deck {
+                    self.draw_deck_waveform_bar(ui);
+                    ui.add_space(4.0);
+                }
+                if self.show_spectrum {
+                    self.draw_spectrum_analyzer(ui);
+                    ui.add_space(6.0);
+                }
+                if self.show_3d || wide_layout {
+                    ui.columns(2, |cols| {
+                        cols[0].label(egui::RichText::new(s.hdr_input_meters).strong());
+                        for i in 0..4 {
+                            Self::draw_meter_fader(
+                                &mut cols[0],
+                                CAPSULE_LABELS[i],
+                                self.in_meters[i],
+                                egui::Color32::from_rgb(80, 195, 130),
+                                &mut self.params.channel_trim_db[i],
+                                -12.0,
+                                12.0,
+                            );
+                        }
+
+                        let dark_m = cols[1].visuals().dark_mode;
+                        cols[1].horizontal(|ui| {
+                            ui.label(egui::RichText::new(s.hdr_output_meters).strong());
+                            if self.out_meters[0].level > 1e-4 || self.out_meters[1].level > 1e-4 {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "L-R: {:+.1} dB",
+                                        self.lr_diff_db_smooth
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(if dark_m {
+                                        egui::Color32::from_rgb(245, 220, 110)
+                                    } else {
+                                        egui::Color32::from_rgb(180, 105, 10)
+                                    }),
+                                );
+                            }
+                        });
                         Self::draw_meter_fader(
-                            &mut cols[0],
-                            CAPSULE_LABELS[i],
+                            &mut cols[1],
+                            s.lbl_out_l,
+                            self.out_meters[0],
+                            egui::Color32::from_rgb(65, 220, 235),
+                            &mut self.params.output_lr_trim_db[0],
+                            -24.0,
+                            12.0,
+                        );
+                        Self::draw_meter_fader(
+                            &mut cols[1],
+                            s.lbl_out_r,
+                            self.out_meters[1],
+                            egui::Color32::from_rgb(245, 115, 205),
+                            &mut self.params.output_lr_trim_db[1],
+                            -24.0,
+                            12.0,
+                        );
+                        cols[1].add_space(4.0);
+                        cols[1].label(
+                            egui::RichText::new(&self.audio.status_message)
+                                .small()
+                                .color(if self.audio.is_running {
+                                    if dark_m {
+                                        egui::Color32::from_rgb(110, 225, 150)
+                                    } else {
+                                        egui::Color32::from_rgb(18, 138, 68)
+                                    }
+                                } else if dark_m {
+                                    egui::Color32::from_gray(170)
+                                } else {
+                                    egui::Color32::from_gray(80)
+                                }),
+                        );
+                        if self.audio.is_running {
+                            let sr = self.audio.active_sample_rate.max(1) as f32;
+                            let buf_ms = (self.telemetry.buffer_frames as f32 / sr) * 1000.0;
+                            cols[1].label(
+                                egui::RichText::new(format!(
+                                    "{}: {:5.1} ms ({:4} {}) | {}: {:4} | {}: {:4}",
+                                    s.lbl_buffer,
+                                    buf_ms,
+                                    self.telemetry.buffer_frames,
+                                    s.lbl_frames,
+                                    s.lbl_underruns,
+                                    self.telemetry.underruns,
+                                    s.lbl_overruns,
+                                    self.telemetry.overruns
+                                ))
+                                .small()
+                                .monospace()
+                                .color(if dark_m {
+                                    egui::Color32::from_gray(155)
+                                } else {
+                                    egui::Color32::from_gray(75)
+                                }),
+                            );
+                        }
+                    });
+                } else {
+                    // Compact single-column meters (both Input and Output) on narrow windows
+                    ui.label(egui::RichText::new(s.hdr_input_meters).strong());
+                    let active_in_ch = match self.params.input_mode {
+                        InputMode::Ambisonic4ch => 4,
+                        InputMode::DirectStereo => 2,
+                        InputMode::DirectMono => 1,
+                    };
+                    for i in 0..active_in_ch {
+                        let lbl = match self.params.input_mode {
+                            InputMode::Ambisonic4ch => CAPSULE_LABELS[i],
+                            InputMode::DirectStereo => {
+                                if i == 0 {
+                                    "In L  "
+                                } else {
+                                    "In R  "
+                                }
+                            }
+                            InputMode::DirectMono => "In 1  ",
+                        };
+                        Self::draw_meter_fader(
+                            ui,
+                            lbl,
                             self.in_meters[i],
                             egui::Color32::from_rgb(80, 195, 130),
                             &mut self.params.channel_trim_db[i],
@@ -3422,8 +6502,9 @@ impl eframe::App for AmbisonicApp {
                             12.0,
                         );
                     }
-
-                    cols[1].horizontal(|ui| {
+                    ui.separator();
+                    let dark_m = ui.visuals().dark_mode;
+                    ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(s.hdr_output_meters).strong());
                         if self.out_meters[0].level > 1e-4 || self.out_meters[1].level > 1e-4 {
                             ui.label(
@@ -3433,12 +6514,16 @@ impl eframe::App for AmbisonicApp {
                                 ))
                                 .monospace()
                                 .small()
-                                .color(egui::Color32::from_rgb(245, 220, 110)),
+                                .color(if dark_m {
+                                    egui::Color32::from_rgb(245, 220, 110)
+                                } else {
+                                    egui::Color32::from_rgb(180, 105, 10)
+                                }),
                             );
                         }
                     });
                     Self::draw_meter_fader(
-                        &mut cols[1],
+                        ui,
                         s.lbl_out_l,
                         self.out_meters[0],
                         egui::Color32::from_rgb(65, 220, 235),
@@ -3447,7 +6532,7 @@ impl eframe::App for AmbisonicApp {
                         12.0,
                     );
                     Self::draw_meter_fader(
-                        &mut cols[1],
+                        ui,
                         s.lbl_out_r,
                         self.out_meters[1],
                         egui::Color32::from_rgb(245, 115, 205),
@@ -3455,128 +6540,63 @@ impl eframe::App for AmbisonicApp {
                         -24.0,
                         12.0,
                     );
-                    cols[1].add_space(4.0);
-                    cols[1].label(
+                    ui.add_space(2.0);
+                    ui.label(
                         egui::RichText::new(&self.audio.status_message)
                             .small()
                             .color(if self.audio.is_running {
-                                egui::Color32::from_rgb(110, 225, 150)
-                            } else {
+                                if dark_m {
+                                    egui::Color32::from_rgb(110, 225, 150)
+                                } else {
+                                    egui::Color32::from_rgb(18, 138, 68)
+                                }
+                            } else if dark_m {
                                 egui::Color32::from_gray(170)
+                            } else {
+                                egui::Color32::from_gray(80)
                             }),
                     );
-                    if self.audio.is_running {
-                        let sr = self.audio.active_sample_rate.max(1) as f32;
-                        let buf_ms = (self.telemetry.buffer_frames as f32 / sr) * 1000.0;
-                        cols[1].label(
-                            egui::RichText::new(format!(
-                                "{}: {:5.1} ms ({:4} {}) | {}: {:4} | {}: {:4}",
-                                s.lbl_buffer,
-                                buf_ms,
-                                self.telemetry.buffer_frames,
-                                s.lbl_frames,
-                                s.lbl_underruns,
-                                self.telemetry.underruns,
-                                s.lbl_overruns,
-                                self.telemetry.overruns
-                            ))
-                            .small()
-                            .monospace()
-                            .color(egui::Color32::from_gray(155)),
-                        );
-                    }
-                });
-            } else {
-                // Compact single-column meters (both Input and Output) when 3D panel is collapsed
-                ui.label(egui::RichText::new(s.hdr_input_meters).strong());
-                let active_in_ch = match self.params.input_mode {
-                    InputMode::Ambisonic4ch => 4,
-                    InputMode::DirectStereo => 2,
-                    InputMode::DirectMono => 1,
-                };
-                for i in 0..active_in_ch {
-                    let lbl = match self.params.input_mode {
-                        InputMode::Ambisonic4ch => CAPSULE_LABELS[i],
-                        InputMode::DirectStereo => {
-                            if i == 0 {
-                                "In L  "
-                            } else {
-                                "In R  "
-                            }
-                        }
-                        InputMode::DirectMono => "In 1  ",
-                    };
-                    Self::draw_meter_fader(
-                        ui,
-                        lbl,
-                        self.in_meters[i],
-                        egui::Color32::from_rgb(80, 195, 130),
-                        &mut self.params.channel_trim_db[i],
-                        -12.0,
-                        12.0,
-                    );
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(s.hdr_output_meters).strong());
-                    if self.out_meters[0].level > 1e-4 || self.out_meters[1].level > 1e-4 {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "L-R: {:+.1} dB",
-                                self.lr_diff_db_smooth
-                            ))
-                            .monospace()
-                            .small()
-                            .color(egui::Color32::from_rgb(245, 220, 110)),
-                        );
-                    }
-                });
-                Self::draw_meter_fader(
-                    ui,
-                    s.lbl_out_l,
-                    self.out_meters[0],
-                    egui::Color32::from_rgb(65, 220, 235),
-                    &mut self.params.output_lr_trim_db[0],
-                    -24.0,
-                    12.0,
-                );
-                Self::draw_meter_fader(
-                    ui,
-                    s.lbl_out_r,
-                    self.out_meters[1],
-                    egui::Color32::from_rgb(245, 115, 205),
-                    &mut self.params.output_lr_trim_db[1],
-                    -24.0,
-                    12.0,
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(&self.audio.status_message)
-                        .small()
-                        .color(if self.audio.is_running {
-                            egui::Color32::from_rgb(110, 225, 150)
-                        } else {
-                            egui::Color32::from_gray(170)
-                        }),
-                );
             }
             ui.add_space(4.0);
         });
 
+        if self.show_deck {
+            // Left-most vertical Music Library column (Folder Tree top + Track List bottom),
+            // positioned directly to the left of the Core Controls column.
+            egui::SidePanel::left("deck_library_panel")
+                .resizable(true)
+                .default_width(250.0)
+                .min_width(195.0)
+                .max_width(440.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    self.draw_deck_library_panel(ui);
+                    ui.add_space(4.0);
+                });
+        }
+
         if self.show_3d {
             if let Some(render_state) = frame.wgpu_render_state() {
-                Viewport3DResources::ensure_init(render_state);
+                if self.params.mono_spatial_enabled {
+                    Viewport3DResources::release_offscreen(render_state);
+                } else {
+                    Viewport3DResources::ensure_init(render_state);
+                }
             }
-            let three_pane_3d = inner_size.map(|sz| sz.x >= 1050.0).unwrap_or(true);
+            let deck_w = if self.show_deck { 255.0 } else { 0.0 };
+            let three_pane_3d = inner_size
+                .map(|sz| sz.x - deck_w >= 1050.0)
+                .unwrap_or(true);
             if three_pane_3d {
                 let win_w = inner_size.map(|sz| sz.x).unwrap_or(1180.0);
                 let win_h = inner_size.map(|sz| sz.y).unwrap_or(760.0);
-                let bottom_h = if self.show_spectrum { 245.0 } else { 155.0 };
-                let mid_h = (win_h - bottom_h).max(280.0);
+                let bottom_h = if ka_layout { dock_h + 12.0 } else { 160.0 };
+                let mid_h = (win_h - bottom_h).max(240.0);
                 // Keep the center 3D viewport near-square (~1.18:1 max) and give extra width to the FX rack
                 let max_3d_w = (mid_h * 1.18).clamp(380.0, 760.0);
-                let fx_max_w = (win_w - 315.0 - 360.0).max(290.0);
-                let fx_min_w = (win_w - 315.0 - max_3d_w).clamp(290.0, fx_max_w);
+                let fx_max_w = (win_w - deck_w - 315.0 - 360.0).max(290.0);
+                let fx_min_w = (win_w - deck_w - 315.0 - max_3d_w).clamp(290.0, fx_max_w);
 
                 // Wide 3-pane studio layout: Left Core Controls | Center Near-Square 3D View | Right FX Rack
                 egui::SidePanel::left("controls_panel")
@@ -3609,63 +6629,97 @@ impl eframe::App for AmbisonicApp {
             }
 
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(s.hdr_3d_view);
-                    if ui.button(s.btn_reset_view).clicked() {
-                        self.camera = OrbitCamera::default();
+                if self.params.mono_spatial_enabled {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(s.sec_mono_binaural).strong());
+                        if ui.button(s.btn_reset_stage).clicked() {
+                            self.params.mono_src_x = 0.75;
+                            self.params.mono_src_y = 0.0;
+                            self.params.mono_head_x = 0.0;
+                            self.params.mono_head_y = 0.0;
+                            self.params.mono_head_yaw_deg = 0.0;
+                            self.params.mono_ear_spacing_m = 0.18;
+                            self.params.mono_room_amount = 0.20;
+                        }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(s.mono_binaural_hint)
+                                .small()
+                                .color(egui::Color32::from_gray(155)),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    let avail = ui.available_size();
+                    self.draw_mono_binaural_canvas(ui, avail);
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(s.hdr_3d_view);
+                        if ui.button(s.btn_reset_view).clicked() {
+                            self.camera = OrbitCamera::default();
+                        }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "DOA: ({:+.2}, {:+.2}, {:+.2})",
+                                self.telemetry.doa_dir.x,
+                                self.telemetry.doa_dir.y,
+                                self.telemetry.doa_dir.z
+                            ))
+                            .monospace(),
+                        );
+                    });
+
+                    let avail = ui.available_size();
+                    let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::drag());
+
+                    if response.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        let delta = response.drag_delta();
+                        if delta.length_sq() > 0.0 {
+                            self.camera.yaw -= delta.x * 0.008;
+                            self.camera.pitch =
+                                (self.camera.pitch + delta.y * 0.008).clamp(-1.45, 1.45);
+                            ctx.request_repaint();
+                        }
+                    } else if response.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
                     }
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "DOA: ({:+.2}, {:+.2}, {:+.2})",
-                            self.telemetry.doa_dir.x,
-                            self.telemetry.doa_dir.y,
-                            self.telemetry.doa_dir.z
-                        ))
-                        .monospace(),
+                    if response.hovered() {
+                        let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+                        if scroll.abs() > 0.0 {
+                            self.camera.distance =
+                                (self.camera.distance - scroll * 0.003).clamp(1.2, 8.0);
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    let dark_3d = ui.visuals().dark_mode;
+                    ui.painter().rect_filled(
+                        rect,
+                        4.0,
+                        if dark_3d {
+                            egui::Color32::from_rgb(18, 20, 26)
+                        } else {
+                            egui::Color32::from_rgb(208, 213, 222)
+                        },
                     );
-                });
 
-                let avail = ui.available_size();
-                let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::drag());
-
-                if response.dragged() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                    let delta = response.drag_delta();
-                    if delta.length_sq() > 0.0 {
-                        self.camera.yaw -= delta.x * 0.008;
-                        self.camera.pitch = (self.camera.pitch + delta.y * 0.008).clamp(-1.45, 1.45);
-                        ctx.request_repaint();
-                    }
-                } else if response.hovered() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    let ppp = ctx.pixels_per_point();
+                    let width_px = (rect.width() * ppp).round().max(1.0) as u32;
+                    let height_px = (rect.height() * ppp).round().max(1.0) as u32;
+                    let cb = egui_wgpu::Callback::new_paint_callback(
+                        rect,
+                        Viewport3DCallback {
+                            camera: self.camera,
+                            width_px,
+                            height_px,
+                            dark_mode: dark_3d,
+                            params: self.params.clone(),
+                            telemetry: self.telemetry,
+                        },
+                    );
+                    ui.painter().add(cb);
                 }
-                if response.hovered() {
-                    let scroll = ctx.input(|i| i.raw_scroll_delta.y);
-                    if scroll.abs() > 0.0 {
-                        self.camera.distance =
-                            (self.camera.distance - scroll * 0.003).clamp(1.2, 8.0);
-                        ctx.request_repaint();
-                    }
-                }
-
-                ui.painter()
-                    .rect_filled(rect, 4.0, egui::Color32::from_rgb(18, 20, 26));
-
-                let ppp = ctx.pixels_per_point();
-                let width_px = (rect.width() * ppp).round().max(1.0) as u32;
-                let height_px = (rect.height() * ppp).round().max(1.0) as u32;
-                let cb = egui_wgpu::Callback::new_paint_callback(
-                    rect,
-                    Viewport3DCallback {
-                        camera: self.camera,
-                        width_px,
-                        height_px,
-                        params: self.params.clone(),
-                        telemetry: self.telemetry,
-                    },
-                );
-                ui.painter().add(cb);
             });
         } else if wide_layout {
             // Wide studio rack mode (3D off): core controls on the left, multi-column FX rack on the right!
@@ -3689,6 +6743,24 @@ impl eframe::App for AmbisonicApp {
             egui::CentralPanel::default().show(ctx, |ui| {
                 self.draw_controls(ui);
             });
+        }
+
+        // Audio Routing & Monitor Settings dialog
+        if self.show_settings {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.show_settings = false;
+            }
+            let mut open = self.show_settings;
+            egui::Window::new(s.win_audio_settings)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .default_width(380.0)
+                .show(ctx, |ui| {
+                    self.draw_audio_routing_settings(ctx, ui);
+                });
+            self.show_settings = open;
         }
 
         // One-shot working-set trim right after startup settles so cold init/font pages don't linger

@@ -1,3 +1,4 @@
+pub mod deck;
 pub mod process_loopback;
 
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::audio::deck::{DeckPitchMode, LocalDeckEngine};
 use crate::audio::process_loopback::{
     enumerate_audio_windows, AppWindowInfo, ProcessLoopbackCapture, PROCESS_LOOPBACK_SR_HZ,
 };
@@ -86,6 +88,7 @@ struct ActiveStreams {
     _input: Stream,
     _output: Stream,
     _monitor: Option<Stream>,
+    _deck_output: Option<Stream>,
 }
 
 /// Manages host device enumeration and the real-time 4ch A-format -> 2ch Stereo (+ optional Monitor) bridge.
@@ -96,8 +99,11 @@ pub struct AudioEngine {
     pub selected_input: Option<usize>,
     pub selected_output: Option<usize>,
     pub selected_monitor: Option<usize>,
+    /// Optional dedicated output device for the Local Music Deck (`None` = Follow Monitor Output).
+    pub selected_deck_output: Option<usize>,
     pub app_windows: Vec<AppWindowInfo>,
     pub selected_app_pid: Option<u32>,
+    pub deck: LocalDeckEngine,
     pub is_running: bool,
     pub monitor_active: bool,
     pub active_sample_rate: u32,
@@ -122,8 +128,10 @@ impl AudioEngine {
             selected_input: None,
             selected_output: None,
             selected_monitor: None,
+            selected_deck_output: None,
             app_windows: Vec::new(),
             selected_app_pid: None,
+            deck: LocalDeckEngine::new(),
             is_running: false,
             monitor_active: false,
             active_sample_rate: 48_000,
@@ -405,6 +413,7 @@ impl AudioEngine {
         if let Some(cap) = self.app_capture.take() {
             let _ = cap.stop();
         }
+        self.deck.detach_producer();
         self.idle_app_producer = None;
         self.streams = None;
         self.is_running = false;
@@ -572,6 +581,55 @@ impl AudioEngine {
         let (app_producer, app_consumer) = RingBuffer::<[f32; 2]>::new(8192);
         self.idle_app_producer = Some(app_producer);
 
+        // Lock-free SPSC ring buffer for Local Music Deck (48 kHz stereo, ~170 ms capacity)
+        let (deck_producer, deck_consumer) = RingBuffer::<[f32; 2]>::new(8192);
+        self.deck.attach_producer(deck_producer);
+        let deck_flush_epoch = self.deck.flush_epoch();
+
+        // Optional dedicated output device for Local Music Deck (`None` = Follow Monitor Output)
+        let (deck_out_producer, deck_out_sr_hz, deck_output_stream) =
+            if let Some(deck_out_idx) = self.selected_deck_output {
+                if let Some(dev_info) = self.output_devices.get(deck_out_idx) {
+                    let deck_out_name = dev_info.name.clone();
+                    if let Ok(mut devs) = out_host.output_devices() {
+                        if let Some(deck_dev) =
+                            devs.find(|d| d.name().ok().as_deref() == Some(deck_out_name.as_str()))
+                        {
+                            match pick_output_config(&deck_dev, target_sr) {
+                                Ok((d_cfg, d_fmt)) => {
+                                    let d_sr = d_cfg.sample_rate.0;
+                                    let (mut dp, dc) = RingBuffer::<[f32; 2]>::new(4096);
+                                    let d_prime = ((d_sr as usize) * 16 / 1000).clamp(192, 1536);
+                                    for _ in 0..d_prime {
+                                        let _ = dp.push([0.0, 0.0]);
+                                    }
+                                    match build_deck_output_stream(
+                                        &deck_dev,
+                                        &d_cfg,
+                                        d_fmt,
+                                        dc,
+                                        Arc::clone(&params),
+                                        d_sr,
+                                    ) {
+                                        Ok(ds) => (Some(dp), d_sr, Some(ds)),
+                                        Err(_) => (None, sr_hz, None),
+                                    }
+                                }
+                                Err(_) => (None, sr_hz, None),
+                            }
+                        } else {
+                            (None, sr_hz, None)
+                        }
+                    } else {
+                        (None, sr_hz, None)
+                    }
+                } else {
+                    (None, sr_hz, None)
+                }
+            } else {
+                (None, sr_hz, None)
+            };
+
         let input_stream = build_input_stream(
             &in_dev,
             &in_cfg,
@@ -581,7 +639,11 @@ impl AudioEngine {
             mon_producer,
             mon_sr_hz,
             mon_same_clock,
+            deck_out_producer,
+            deck_out_sr_hz,
             app_consumer,
+            deck_consumer,
+            deck_flush_epoch,
             params,
             Arc::clone(&telemetry),
         )?;
@@ -604,12 +666,16 @@ impl AudioEngine {
         if let Some(ms) = monitor_stream.as_ref() {
             let _ = ms.play();
         }
+        if let Some(ds) = deck_output_stream.as_ref() {
+            let _ = ds.play();
+        }
 
         self.monitor_active = monitor_stream.is_some();
         self.streams = Some(ActiveStreams {
             _input: input_stream,
             _output: output_stream,
             _monitor: monitor_stream,
+            _deck_output: deck_output_stream,
         });
         self.is_running = true;
         self.last_in_ticks = 0;
@@ -961,6 +1027,77 @@ impl AppPullResampler {
     }
 }
 
+/// Exact-rate pull-side linear resampler for the Local Music Deck (48 kHz -> `in_sr_hz`).
+/// Unlike `AppPullResampler`, it never drops samples for clock-drift trimming because local file
+/// decoding is driven directly by the audio callback's pull rate.
+struct DeckPullResampler {
+    step: f64,
+    phase: f64,
+    prev: [f32; 2],
+    curr: [f32; 2],
+    primed: bool,
+    last_flush_epoch: u32,
+}
+
+impl DeckPullResampler {
+    fn new(in_sr_hz: u32, initial_epoch: u32) -> Self {
+        Self {
+            step: crate::audio::deck::DECK_OUTPUT_SR_HZ as f64 / in_sr_hz.max(8_000) as f64,
+            phase: 0.0,
+            prev: [0.0; 2],
+            curr: [0.0; 2],
+            primed: false,
+            last_flush_epoch: initial_epoch,
+        }
+    }
+
+    #[inline]
+    fn check_flush(&mut self, consumer: &mut Consumer<[f32; 2]>, epoch: u32) {
+        if epoch != self.last_flush_epoch {
+            self.last_flush_epoch = epoch;
+            while consumer.pop().is_ok() {}
+            self.primed = false;
+            self.phase = 0.0;
+            self.prev = [0.0; 2];
+            self.curr = [0.0; 2];
+        }
+    }
+
+    #[inline]
+    fn next_sample(&mut self, consumer: &mut Consumer<[f32; 2]>) -> [f32; 2] {
+        if !self.primed {
+            if consumer.slots() < 64 {
+                return [0.0; 2];
+            }
+            self.prev = consumer.pop().unwrap_or([0.0; 2]);
+            self.curr = consumer.pop().unwrap_or(self.prev);
+            self.phase = 0.0;
+            self.primed = true;
+        }
+
+        let t = self.phase as f32;
+        let out = [
+            self.prev[0] + (self.curr[0] - self.prev[0]) * t,
+            self.prev[1] + (self.curr[1] - self.prev[1]) * t,
+        ];
+        self.phase += self.step;
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            self.prev = self.curr;
+            match consumer.pop() {
+                Ok(s) => self.curr = s,
+                Err(_) => {
+                    self.curr = [self.curr[0] * 0.9, self.curr[1] * 0.9];
+                    if self.curr[0].abs() < 1e-5 && self.curr[1].abs() < 1e-5 {
+                        self.primed = false;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_input_stream(
     device: &cpal::Device,
@@ -971,7 +1108,11 @@ fn build_input_stream(
     monitor_producer: Option<Producer<[f32; 2]>>,
     mon_sr_hz: u32,
     mon_same_clock: bool,
+    deck_out_producer: Option<Producer<[f32; 2]>>,
+    deck_out_sr_hz: u32,
     app_consumer: Consumer<[f32; 2]>,
+    deck_consumer: Consumer<[f32; 2]>,
+    deck_flush_epoch: Arc<std::sync::atomic::AtomicU32>,
     params: Arc<AtomicDspParams>,
     telemetry: Arc<AtomicTelemetry>,
 ) -> Result<Stream, String> {
@@ -984,7 +1125,11 @@ fn build_input_stream(
             monitor_producer,
             mon_sr_hz,
             mon_same_clock,
+            deck_out_producer,
+            deck_out_sr_hz,
             app_consumer,
+            deck_consumer,
+            deck_flush_epoch,
             params,
             telemetry,
         ),
@@ -996,7 +1141,11 @@ fn build_input_stream(
             monitor_producer,
             mon_sr_hz,
             mon_same_clock,
+            deck_out_producer,
+            deck_out_sr_hz,
             app_consumer,
+            deck_consumer,
+            deck_flush_epoch,
             params,
             telemetry,
         ),
@@ -1008,7 +1157,11 @@ fn build_input_stream(
             monitor_producer,
             mon_sr_hz,
             mon_same_clock,
+            deck_out_producer,
+            deck_out_sr_hz,
             app_consumer,
+            deck_consumer,
+            deck_flush_epoch,
             params,
             telemetry,
         ),
@@ -1020,7 +1173,11 @@ fn build_input_stream(
             monitor_producer,
             mon_sr_hz,
             mon_same_clock,
+            deck_out_producer,
+            deck_out_sr_hz,
             app_consumer,
+            deck_consumer,
+            deck_flush_epoch,
             params,
             telemetry,
         ),
@@ -1032,7 +1189,11 @@ fn build_input_stream(
             monitor_producer,
             mon_sr_hz,
             mon_same_clock,
+            deck_out_producer,
+            deck_out_sr_hz,
             app_consumer,
+            deck_consumer,
+            deck_flush_epoch,
             params,
             telemetry,
         ),
@@ -1049,7 +1210,11 @@ fn build_input_stream_typed<T>(
     mut monitor_producer: Option<Producer<[f32; 2]>>,
     mon_sr_hz: u32,
     mon_same_clock: bool,
+    mut deck_out_producer: Option<Producer<[f32; 2]>>,
+    deck_out_sr_hz: u32,
     mut app_consumer: Consumer<[f32; 2]>,
+    mut deck_consumer: Consumer<[f32; 2]>,
+    deck_flush_epoch: Arc<std::sync::atomic::AtomicU32>,
     params: Arc<AtomicDspParams>,
     telemetry: Arc<AtomicTelemetry>,
 ) -> Result<Stream, String>
@@ -1065,10 +1230,24 @@ where
     // Main output (VB-CABLE) always has an independent virtual clock -> enable drift correction.
     let mut main_resampler = StereoResampler::new(in_sr_hz, out_sr_hz, false);
     let mut mon_resampler = StereoResampler::new(in_sr_hz, mon_sr_hz, mon_same_clock);
+    let mut deck_out_resampler = StereoResampler::new(in_sr_hz, deck_out_sr_hz, false);
     let mut app_resampler = AppPullResampler::new(in_sr_hz);
     let mut app_pitch = crate::dsp::ducking::StereoPitchShifter::new(in_sr_hz as f32);
     let mut app_ducker = crate::dsp::ducking::AppSidechainDucker::new(in_sr_hz as f32);
+    let init_flush = deck_flush_epoch.load(std::sync::atomic::Ordering::Acquire);
+    let mut deck_resampler = DeckPullResampler::new(in_sr_hz, init_flush);
+    let mut deck_pitch = crate::dsp::ducking::StereoPitchShifter::new(in_sr_hz as f32);
+    let mut deck_ducker = crate::dsp::ducking::AppSidechainDucker::new(in_sr_hz as f32);
     let ring_cap = producer.buffer().capacity();
+    // Per-sample gain & routing smoothers (~10 ms) to eliminate zipper noise & toggle clicks
+    let mix_alpha = crate::dsp::smooth_coeff(0.010, in_sr_hz as f32);
+    let mut mix_sm_init = false;
+    let mut app_gain_sm = 0.0_f32;
+    let mut deck_gain_sm = 0.0_f32;
+    let mut mon_mic_sm = 0.0_f32;
+    let mut mon_app_sm = 0.0_f32;
+    let mut mon_deck_sm = 0.0_f32;
+    let mut deck_ded_sm = 0.0_f32;
 
     let err_telemetry = Arc::clone(&telemetry);
     device
@@ -1088,11 +1267,52 @@ where
                     let mon_fill = mp.buffer().capacity().saturating_sub(mp.slots());
                     mon_resampler.update_drift(mon_fill);
                 }
+                if let Some(dp) = deck_out_producer.as_ref() {
+                    let d_fill = dp.buffer().capacity().saturating_sub(dp.slots());
+                    deck_out_resampler.update_drift(d_fill);
+                }
 
                 let p = params.load();
                 app_resampler.update_drift(&mut app_consumer, p.app_capture_enabled);
-                let app_gain = if p.app_capture_enabled {
+                deck_resampler.check_flush(
+                    &mut deck_consumer,
+                    deck_flush_epoch.load(std::sync::atomic::Ordering::Acquire),
+                );
+                let deck_has_audio = deck_consumer.slots() > 0 || deck_resampler.primed;
+                let target_app_gain = if p.app_capture_enabled && p.app_capture_gain_db > -59.9 {
                     db_to_linear(p.app_capture_gain_db)
+                } else {
+                    0.0
+                };
+                let target_deck_gain = if p.deck_gain_db > -59.9 {
+                    db_to_linear(p.deck_gain_db)
+                } else {
+                    0.0
+                };
+                let has_dedicated_deck_out = deck_out_producer.is_some();
+                let target_mon_mic = if p.monitor_enabled { 1.0 } else { 0.0 };
+                let target_mon_app = if p.app_capture_enabled && p.app_route_to_monitor {
+                    1.0
+                } else {
+                    0.0
+                };
+                let target_mon_deck = if p.deck_route_to_monitor && !has_dedicated_deck_out {
+                    1.0
+                } else {
+                    0.0
+                };
+                let target_deck_ded = if p.deck_route_to_monitor { 1.0 } else { 0.0 };
+                if !mix_sm_init {
+                    app_gain_sm = target_app_gain;
+                    deck_gain_sm = target_deck_gain;
+                    mon_mic_sm = target_mon_mic;
+                    mon_app_sm = target_mon_app;
+                    mon_deck_sm = target_mon_deck;
+                    deck_ded_sm = target_deck_ded;
+                    mix_sm_init = true;
+                }
+                let deck_keylock_semi = if p.deck_pitch_mode == DeckPitchMode::KeyLock {
+                    p.deck_pitch_semi
                 } else {
                     0.0
                 };
@@ -1100,6 +1320,13 @@ where
                 let mut out_peaks = [0.0_f32; 2];
 
                 for frame in data.chunks_exact(channels) {
+                    app_gain_sm += (target_app_gain - app_gain_sm) * mix_alpha;
+                    deck_gain_sm += (target_deck_gain - deck_gain_sm) * mix_alpha;
+                    mon_mic_sm += (target_mon_mic - mon_mic_sm) * mix_alpha;
+                    mon_app_sm += (target_mon_app - mon_app_sm) * mix_alpha;
+                    mon_deck_sm += (target_mon_deck - mon_deck_sm) * mix_alpha;
+                    deck_ded_sm += (target_deck_ded - deck_ded_sm) * mix_alpha;
+
                     let mut a = [0.0_f32; 4];
                     let limit = channels.min(4);
                     for ch in 0..limit {
@@ -1114,15 +1341,14 @@ where
                     // 1. Microphone signal goes through full Ambisonic + 2ch FX chain
                     let mic_stereo = dsp.process_frame(a, &p);
 
-                    // 2. Captured App Audio bypasses mic FX chain, optionally sidechain-ducks on voice,
-                    //    and mixes into final main output.
-                    let main_stereo = if p.app_capture_enabled {
+                    // 2. Captured App Audio (bypasses mic FX chain)
+                    let app_contrib = if p.app_capture_enabled {
                         let app_raw = app_resampler.next_sample(&mut app_consumer);
                         let app_shifted = app_pitch.process(
-                            [app_raw[0] * app_gain, app_raw[1] * app_gain],
+                            [app_raw[0] * app_gain_sm, app_raw[1] * app_gain_sm],
                             p.app_pitch_semi,
                         );
-                        let app_ducked = app_ducker.process(
+                        app_ducker.process(
                             app_shifted,
                             mic_stereo,
                             p.duck_enabled,
@@ -1132,21 +1358,51 @@ where
                             p.duck_depth_db,
                             p.duck_release_ms,
                             p.duck_freq_hz,
-                        );
-                        [
-                            soft_limit(mic_stereo[0] + app_ducked[0]),
-                            soft_limit(mic_stereo[1] + app_ducked[1]),
-                        ]
+                        )
                     } else {
-                        mic_stereo
+                        [0.0, 0.0]
                     };
 
-                    // 3. Monitor hears mic FX only by default, or combined mix if user enables routing
-                    let mon_stereo = if p.app_capture_enabled && p.app_route_to_monitor {
-                        main_stereo
+                    // 3. Local Music Deck Audio (bypasses mic FX chain; supports MUL or Key-Lock + Ducking)
+                    let deck_contrib = if deck_has_audio {
+                        let deck_raw = deck_resampler.next_sample(&mut deck_consumer);
+                        let deck_shifted = deck_pitch.process(
+                            [deck_raw[0] * deck_gain_sm, deck_raw[1] * deck_gain_sm],
+                            deck_keylock_semi,
+                        );
+                        deck_ducker.process(
+                            deck_shifted,
+                            mic_stereo,
+                            p.duck_enabled,
+                            p.duck_mode,
+                            p.duck_stereo_link,
+                            p.duck_threshold_db,
+                            p.duck_depth_db,
+                            p.duck_release_ms,
+                            p.duck_freq_hz,
+                        )
                     } else {
-                        mic_stereo
+                        [0.0, 0.0]
                     };
+
+                    let main_stereo = [
+                        soft_limit(mic_stereo[0] + app_contrib[0] + deck_contrib[0]),
+                        soft_limit(mic_stereo[1] + app_contrib[1] + deck_contrib[1]),
+                    ];
+
+                    // 4. Three independent smoothed monitor feeds (zero toggle pops):
+                    let mon_stereo = [
+                        soft_limit(
+                            mic_stereo[0] * mon_mic_sm
+                                + app_contrib[0] * mon_app_sm
+                                + deck_contrib[0] * mon_deck_sm,
+                        ),
+                        soft_limit(
+                            mic_stereo[1] * mon_mic_sm
+                                + app_contrib[1] * mon_app_sm
+                                + deck_contrib[1] * mon_deck_sm,
+                        ),
+                    ];
 
                     rta.push_stereo(main_stereo);
                     mic_rta.push_stereo(mic_stereo);
@@ -1161,6 +1417,15 @@ where
                     if let Some(mp) = monitor_producer.as_mut() {
                         mon_resampler.push_sample(mon_stereo, |s| {
                             let _ = mp.push(s);
+                        });
+                    }
+                    if let Some(dp) = deck_out_producer.as_mut() {
+                        let deck_dedicated = [
+                            soft_limit(deck_contrib[0] * deck_ded_sm),
+                            soft_limit(deck_contrib[1] * deck_ded_sm),
+                        ];
+                        deck_out_resampler.push_sample(deck_dedicated, |s| {
+                            let _ = dp.push(s);
                         });
                     }
                 }
@@ -1354,6 +1619,9 @@ where
     let high_water = ((sample_rate_hz as usize) * 75 / 1000).clamp(1024, 3800);
     let target_fill = ((sample_rate_hz as usize) * 16 / 1000).clamp(192, high_water / 2);
     let mut last_frame = [0.0_f32; 2];
+    let mon_alpha = crate::dsp::smooth_coeff(0.010, sample_rate_hz as f32);
+    let mut mon_gain_sm = 0.0_f32;
+    let mut mon_sm_init = false;
 
     device
         .build_output_stream(
@@ -1372,13 +1640,21 @@ where
                 }
 
                 let p = params.load();
-                let mon_gain = if p.monitor_enabled {
+                let any_mon = p.monitor_enabled
+                    || (p.app_capture_enabled && p.app_route_to_monitor)
+                    || p.deck_route_to_monitor;
+                let target_mon_gain = if any_mon {
                     db_to_linear(p.monitor_gain_db)
                 } else {
                     0.0
                 };
+                if !mon_sm_init {
+                    mon_gain_sm = target_mon_gain;
+                    mon_sm_init = true;
+                }
 
                 for frame in data.chunks_exact_mut(channels) {
+                    mon_gain_sm += (target_mon_gain - mon_gain_sm) * mon_alpha;
                     let sample = match consumer.pop() {
                         Ok(s) => {
                             last_frame = s;
@@ -1391,8 +1667,8 @@ where
                         }
                     };
 
-                    let l = soft_limit(sample[0] * mon_gain);
-                    let r = soft_limit(sample[1] * mon_gain);
+                    let l = soft_limit(sample[0] * mon_gain_sm);
+                    let r = soft_limit(sample[1] * mon_gain_sm);
                 frame[0] = T::from_sample(l);
                 if channels >= 2 {
                     frame[1] = T::from_sample(r);
@@ -1408,6 +1684,94 @@ where
         None,
     )
     .map_err(|e| format!("Failed to build monitor stream: {e}"))
+}
+
+fn build_deck_output_stream(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    format: SampleFormat,
+    consumer: Consumer<[f32; 2]>,
+    params: Arc<AtomicDspParams>,
+    sample_rate_hz: u32,
+) -> Result<Stream, String> {
+    match format {
+        SampleFormat::F32 => {
+            build_deck_output_stream_typed::<f32>(device, config, consumer, params, sample_rate_hz)
+        }
+        SampleFormat::I32 => {
+            build_deck_output_stream_typed::<i32>(device, config, consumer, params, sample_rate_hz)
+        }
+        SampleFormat::F64 => {
+            build_deck_output_stream_typed::<f64>(device, config, consumer, params, sample_rate_hz)
+        }
+        SampleFormat::I16 => {
+            build_deck_output_stream_typed::<i16>(device, config, consumer, params, sample_rate_hz)
+        }
+        SampleFormat::U16 => {
+            build_deck_output_stream_typed::<u16>(device, config, consumer, params, sample_rate_hz)
+        }
+        other => Err(format!("Unsupported deck output sample format: {other:?}")),
+    }
+}
+
+fn build_deck_output_stream_typed<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    mut consumer: Consumer<[f32; 2]>,
+    params: Arc<AtomicDspParams>,
+    sample_rate_hz: u32,
+) -> Result<Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = config.channels as usize;
+    let high_water = ((sample_rate_hz as usize) * 75 / 1000).clamp(1024, 3800);
+    let target_fill = ((sample_rate_hz as usize) * 16 / 1000).clamp(192, high_water / 2);
+    let mut last_frame = [0.0_f32; 2];
+
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                if channels == 0 {
+                    return;
+                }
+                let avail = consumer.slots();
+                if avail > high_water {
+                    let drop_n = avail - target_fill;
+                    for _ in 0..drop_n {
+                        if consumer.pop().is_err() {
+                            break;
+                        }
+                    }
+                }
+                let p = params.load();
+                let gain = if p.deck_route_to_monitor { 1.0_f32 } else { 0.0_f32 };
+                for frame in data.chunks_exact_mut(channels) {
+                    let sample = match consumer.pop() {
+                        Ok(s) => {
+                            last_frame = s;
+                            s
+                        }
+                        Err(_) => {
+                            last_frame[0] *= 0.95;
+                            last_frame[1] *= 0.95;
+                            last_frame
+                        }
+                    };
+                    frame[0] = T::from_sample(soft_limit(sample[0] * gain));
+                    if channels >= 2 {
+                        frame[1] = T::from_sample(soft_limit(sample[1] * gain));
+                    }
+                    for ch in frame.iter_mut().skip(2) {
+                        *ch = T::from_sample(0.0);
+                    }
+                }
+            },
+            move |_err| {},
+            None,
+        )
+        .map_err(|e| format!("Failed to build deck output stream: {e}"))
 }
 
 #[cfg(test)]

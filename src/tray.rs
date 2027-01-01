@@ -13,12 +13,12 @@ pub struct TraySignals {
 mod imp {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{mpsc, Arc};
 
     use eframe::egui;
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     use super::TraySignals;
     use crate::i18n::Language;
@@ -29,6 +29,26 @@ mod imp {
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_QUIT: u32 = 0x0012;
+    const WM_APP_UPDATE_LANG: u32 = 0x8001;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: Point,
+        lprivate: u32,
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -37,11 +57,16 @@ mod imp {
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetMessageW(lp_msg: *mut Msg, hwnd: Hwnd, msg_min: u32, msg_max: u32) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> Hwnd;
+        fn GetCurrentThreadId() -> u32;
         fn SetProcessWorkingSetSize(
             h_process: Hwnd,
             dw_minimum_working_set_size: usize,
@@ -115,116 +140,176 @@ mod imp {
     }
 
     pub struct TrayController {
-        _tray: Option<TrayIcon>,
-        item_show: Option<MenuItem>,
-        item_mute: Option<MenuItem>,
-        item_quit: Option<MenuItem>,
+        available: Arc<AtomicBool>,
+        tray_thread_id: Arc<AtomicU32>,
+        lang_tx: mpsc::Sender<Language>,
         pub signals: Arc<TraySignals>,
     }
 
     impl TrayController {
         pub fn new(ctx: egui::Context, lang: Language) -> Self {
             let signals = Arc::new(TraySignals::default());
-            let s = lang.strings();
+            let available = Arc::new(AtomicBool::new(false));
+            let tray_thread_id = Arc::new(AtomicU32::new(0));
+            let (lang_tx, lang_rx) = mpsc::channel::<Language>();
 
-            let id_show = MenuId::new("ambisonic_show_hide");
-            let id_mute = MenuId::new("ambisonic_toggle_mute");
-            let id_quit = MenuId::new("ambisonic_quit");
+            let avail_c = Arc::clone(&available);
+            let tid_c = Arc::clone(&tray_thread_id);
+            let sig_c = Arc::clone(&signals);
+            let ctx_c = ctx;
 
-            let item_show = MenuItem::with_id(id_show.clone(), s.tray_show_hide, true, None);
-            let item_mute = MenuItem::with_id(id_mute.clone(), s.tray_toggle_mute, true, None);
-            let item_quit = MenuItem::with_id(id_quit.clone(), s.tray_quit, true, None);
+            // Spawn a dedicated Win32 message-pump thread for the TrayIcon so right-clicking
+            // the tray (`TrackPopupMenu` modal loop) NEVER blocks the main eframe/wgpu UI thread!
+            let _ = std::thread::Builder::new()
+                .name("tray-ui-pump".to_string())
+                .spawn(move || {
+                    // SAFETY: Pure Win32 query returning current OS thread ID.
+                    let tid = unsafe { GetCurrentThreadId() };
+                    tid_c.store(tid, Ordering::Release);
 
-            let menu = Menu::new();
-            let _ = menu.append(&item_show);
-            let _ = menu.append(&item_mute);
-            let _ = menu.append(&PredefinedMenuItem::separator());
-            let _ = menu.append(&item_quit);
+                    let s = lang.strings();
+                    let id_show = MenuId::new("ambisonic_show_hide");
+                    let id_mute = MenuId::new("ambisonic_toggle_mute");
+                    let id_quit = MenuId::new("ambisonic_quit");
 
-            let icon = build_tray_icon_rgba();
-            let tray = TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_tooltip("Ambisonic Virtual Mic")
-                .with_icon(icon)
-                .build()
-                .ok();
+                    let item_show =
+                        MenuItem::with_id(id_show.clone(), s.tray_show_hide, true, None);
+                    let item_mute =
+                        MenuItem::with_id(id_mute.clone(), s.tray_toggle_mute, true, None);
+                    let item_quit = MenuItem::with_id(id_quit.clone(), s.tray_quit, true, None);
 
-            if tray.is_some() {
-                // Listener thread 1: tray icon left click / double-click
-                let sig_click = Arc::clone(&signals);
-                let ctx_click = ctx.clone();
-                std::thread::spawn(move || {
-                    let rx = TrayIconEvent::receiver();
-                    while let Ok(ev) = rx.recv() {
-                        let should_show = matches!(
-                            ev,
-                            TrayIconEvent::Click {
-                                button: MouseButton::Left,
-                                button_state: MouseButtonState::Up,
-                                ..
-                            } | TrayIconEvent::DoubleClick {
-                                button: MouseButton::Left,
-                                ..
-                            }
-                        );
-                        if should_show {
-                            sig_click.force_show.store(true, Ordering::Relaxed);
-                            win32_show_window();
-                            ctx_click.request_repaint();
-                        }
+                    let menu = Menu::new();
+                    let _ = menu.append(&item_show);
+                    let _ = menu.append(&item_mute);
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&item_quit);
+
+                    let icon = build_tray_icon_rgba();
+                    let tray = TrayIconBuilder::new()
+                        .with_menu(Box::new(menu))
+                        .with_tooltip("Ambisonic Virtual Mic")
+                        .with_icon(icon)
+                        .build()
+                        .ok();
+
+                    if tray.is_none() {
+                        return;
                     }
-                });
+                    avail_c.store(true, Ordering::Release);
 
-                // Listener thread 2: tray context menu events
-                let sig_menu = Arc::clone(&signals);
-                let ctx_menu = ctx;
-                std::thread::spawn(move || {
-                    let rx = MenuEvent::receiver();
-                    while let Ok(ev) = rx.recv() {
-                        if ev.id == id_show {
-                            if win32_is_visible() {
-                                sig_menu.toggle_show.store(true, Ordering::Relaxed);
-                                ctx_menu.request_repaint();
-                            } else {
-                                sig_menu.force_show.store(true, Ordering::Relaxed);
+                    // Listener thread 1: tray icon left click / double-click
+                    let sig_click = Arc::clone(&sig_c);
+                    let ctx_click = ctx_c.clone();
+                    std::thread::spawn(move || {
+                        let rx = TrayIconEvent::receiver();
+                        while let Ok(ev) = rx.recv() {
+                            let should_show = matches!(
+                                ev,
+                                TrayIconEvent::Click {
+                                    button: MouseButton::Left,
+                                    button_state: MouseButtonState::Up,
+                                    ..
+                                } | TrayIconEvent::DoubleClick {
+                                    button: MouseButton::Left,
+                                    ..
+                                }
+                            );
+                            if should_show {
+                                sig_click.force_show.store(true, Ordering::Relaxed);
                                 win32_show_window();
+                                ctx_click.request_repaint();
+                            }
+                        }
+                    });
+
+                    // Listener thread 2: tray context menu events
+                    let sig_menu = Arc::clone(&sig_c);
+                    let ctx_menu = ctx_c;
+                    std::thread::spawn(move || {
+                        let rx = MenuEvent::receiver();
+                        while let Ok(ev) = rx.recv() {
+                            if ev.id == id_show {
+                                if win32_is_visible() {
+                                    sig_menu.toggle_show.store(true, Ordering::Relaxed);
+                                    ctx_menu.request_repaint();
+                                } else {
+                                    sig_menu.force_show.store(true, Ordering::Relaxed);
+                                    win32_show_window();
+                                    ctx_menu.request_repaint();
+                                }
+                            } else if ev.id == id_mute {
+                                sig_menu.toggle_mute.store(true, Ordering::Relaxed);
+                                ctx_menu.request_repaint();
+                            } else if ev.id == id_quit {
+                                sig_menu.quit.store(true, Ordering::Relaxed);
+                                win32_post_close();
                                 ctx_menu.request_repaint();
                             }
-                        } else if ev.id == id_mute {
-                            sig_menu.toggle_mute.store(true, Ordering::Relaxed);
-                            ctx_menu.request_repaint();
-                        } else if ev.id == id_quit {
-                            sig_menu.quit.store(true, Ordering::Relaxed);
-                            win32_post_close();
-                            ctx_menu.request_repaint();
+                        }
+                    });
+
+                    // Dedicated Win32 message loop for the tray HWND
+                    let mut msg = Msg {
+                        hwnd: std::ptr::null_mut(),
+                        message: 0,
+                        wparam: 0,
+                        lparam: 0,
+                        time: 0,
+                        pt: Point::default(),
+                        lprivate: 0,
+                    };
+                    // SAFETY: Standard Win32 GetMessageW/TranslateMessage/DispatchMessageW loop
+                    // on this thread's own message queue; exits cleanly on WM_QUIT.
+                    unsafe {
+                        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                            if msg.message == WM_APP_UPDATE_LANG {
+                                while let Ok(new_lang) = lang_rx.try_recv() {
+                                    let st = new_lang.strings();
+                                    item_show.set_text(st.tray_show_hide);
+                                    item_mute.set_text(st.tray_toggle_mute);
+                                    item_quit.set_text(st.tray_quit);
+                                }
+                            } else {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
                         }
                     }
+                    drop(tray);
                 });
-            }
 
             Self {
-                _tray: tray,
-                item_show: Some(item_show),
-                item_mute: Some(item_mute),
-                item_quit: Some(item_quit),
+                available,
+                tray_thread_id,
+                lang_tx,
                 signals,
             }
         }
 
         pub fn is_available(&self) -> bool {
-            self._tray.is_some()
+            self.available.load(Ordering::Acquire)
         }
 
         pub fn update_language(&self, lang: Language) {
-            let s = lang.strings();
-            if let Some(item) = &self.item_show {
-                item.set_text(s.tray_show_hide);
+            let _ = self.lang_tx.send(lang);
+            let tid = self.tray_thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                // SAFETY: Valid Win32 thread ID for our tray pump thread.
+                unsafe {
+                    PostThreadMessageW(tid, WM_APP_UPDATE_LANG, 0, 0);
+                }
             }
-            if let Some(item) = &self.item_mute {
-                item.set_text(s.tray_toggle_mute);
-            }
-            if let Some(item) = &self.item_quit {
-                item.set_text(s.tray_quit);
+        }
+    }
+
+    impl Drop for TrayController {
+        fn drop(&mut self) {
+            let tid = self.tray_thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                // SAFETY: Posting WM_QUIT exits the tray thread's GetMessageW loop cleanly.
+                unsafe {
+                    PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                }
             }
         }
     }

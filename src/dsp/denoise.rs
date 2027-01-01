@@ -380,6 +380,279 @@ impl StereoSpectralDenoiser {
     }
 }
 
+/// Zero-allocation, 4-channel spatially-linked B-Format (ACN `[W, Y, Z, X]`) STFT Wiener Denoiser.
+///
+/// Computes rotation-invariant total B-Format energy per bin (`|W|^2 + |Y|^2 + |Z|^2 + |X|^2`)
+/// and applies ONE identical real-valued Wiener gain mask to all 4 channels, preserving 100% of
+/// inter-channel directional ratios and phase while keeping the 3D DOA compass & Spatial Focus
+/// rock-steady under stationary fan/AC noise.
+pub struct BFormatSpectralDenoiser {
+    n: usize,
+    hop: usize,
+    bins: usize,
+    window: Vec<f32>,
+    bit_rev: Vec<usize>,
+    twiddles_re: Vec<f32>,
+    twiddles_im: Vec<f32>,
+
+    in_buf: [Vec<f32>; 4],
+    out_buf: [Vec<f32>; 4],
+    hop_pos: usize,
+
+    fft_re: [Vec<f32>; 4],
+    fft_im: [Vec<f32>; 4],
+
+    noise_psd: Vec<f32>,
+    learn_acc: Vec<f32>,
+    raw_gain: Vec<f32>,
+    smooth_gain: Vec<f32>,
+
+    learn_delay_frames: u32,
+    learn_delay_left: u32,
+    learn_frames_total: u32,
+    learn_frames_done: u32,
+    learning: bool,
+    has_profile: bool,
+    last_learn_seq: u32,
+}
+
+impl BFormatSpectralDenoiser {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        let n: usize = if sr > 56_000.0 { 1024 } else { 512 };
+        let hop = n / 2;
+        let bins = n / 2 + 1;
+
+        let mut window = vec![0.0_f32; n];
+        for (i, w) in window.iter_mut().enumerate() {
+            *w = (PI * (i as f32 + 0.5) / n as f32).sin();
+        }
+
+        let bits = n.trailing_zeros();
+        let mut bit_rev = vec![0usize; n];
+        for (i, slot) in bit_rev.iter_mut().enumerate() {
+            *slot = i.reverse_bits() >> (usize::BITS - bits);
+        }
+
+        let mut twiddles_re = Vec::with_capacity(n / 2);
+        let mut twiddles_im = Vec::with_capacity(n / 2);
+        for k in 0..(n / 2) {
+            let ang = -2.0 * PI * (k as f32) / (n as f32);
+            twiddles_re.push(ang.cos());
+            twiddles_im.push(ang.sin());
+        }
+
+        let learn_delay_frames = ((0.35 * sr / hop as f32).round() as u32).clamp(8, 120);
+        let learn_frames_total = ((1.5 * sr / hop as f32).round() as u32).clamp(40, 400);
+
+        Self {
+            n,
+            hop,
+            bins,
+            window,
+            bit_rev,
+            twiddles_re,
+            twiddles_im,
+            in_buf: std::array::from_fn(|_| vec![0.0; n]),
+            out_buf: std::array::from_fn(|_| vec![0.0; n]),
+            hop_pos: 0,
+            fft_re: std::array::from_fn(|_| vec![0.0; n]),
+            fft_im: std::array::from_fn(|_| vec![0.0; n]),
+            noise_psd: vec![0.0; bins],
+            learn_acc: vec![0.0; bins],
+            raw_gain: vec![1.0; bins],
+            smooth_gain: vec![1.0; bins],
+            learn_delay_frames,
+            learn_delay_left: 0,
+            learn_frames_total,
+            learn_frames_done: 0,
+            learning: false,
+            has_profile: false,
+            last_learn_seq: 0,
+        }
+    }
+
+    #[inline]
+    pub fn status_code(&self) -> u8 {
+        if self.learning {
+            if self.learn_delay_left > 0 {
+                return 1;
+            }
+            let pct = ((self.learn_frames_done as f32 / self.learn_frames_total.max(1) as f32)
+                * 98.0)
+                .round() as u8;
+            (pct + 2).clamp(2, 100)
+        } else if self.has_profile {
+            101
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn start_learning(&mut self) {
+        self.learning = true;
+        self.learn_delay_left = self.learn_delay_frames;
+        self.learn_frames_done = 0;
+        self.learn_acc.fill(0.0);
+    }
+
+    /// Process one B-Format `[W, Y, Z, X]` sample frame (zero allocations).
+    #[inline]
+    pub fn process(
+        &mut self,
+        b: [f32; 4],
+        enabled: bool,
+        strength: f32,
+        max_cut_db: f32,
+        learn_seq: u32,
+    ) -> [f32; 4] {
+        if learn_seq != self.last_learn_seq {
+            self.last_learn_seq = learn_seq;
+            self.start_learning();
+        }
+
+        if !enabled && !self.learning {
+            return b;
+        }
+
+        let write_idx = self.hop + self.hop_pos;
+        let mut out = [0.0_f32; 4];
+        for ch in 0..4 {
+            self.in_buf[ch][write_idx] = b[ch];
+            out[ch] = self.out_buf[ch][self.hop_pos];
+        }
+
+        self.hop_pos += 1;
+        if self.hop_pos >= self.hop {
+            self.process_frame(strength, max_cut_db);
+            self.hop_pos = 0;
+        }
+
+        if enabled && self.has_profile && !self.learning {
+            out
+        } else {
+            b
+        }
+    }
+
+    fn process_frame(&mut self, strength: f32, max_cut_db: f32) {
+        let n = self.n;
+        let hop = self.hop;
+        let bins = self.bins;
+
+        for ch in 0..4 {
+            for i in 0..n {
+                self.fft_re[ch][i] = self.in_buf[ch][i] * self.window[i];
+                self.fft_im[ch][i] = 0.0;
+            }
+            self.in_buf[ch].copy_within(hop..n, 0);
+            StereoSpectralDenoiser::fft_in_place(
+                &mut self.fft_re[ch],
+                &mut self.fft_im[ch],
+                &self.bit_rev,
+                &self.twiddles_re,
+                &self.twiddles_im,
+                false,
+            );
+        }
+
+        if self.learning {
+            if self.learn_delay_left > 0 {
+                self.learn_delay_left -= 1;
+            } else {
+                for k in 0..bins {
+                    let mut p = 0.0_f32;
+                    for ch in 0..4 {
+                        let re = self.fft_re[ch][k];
+                        let im = self.fft_im[ch][k];
+                        p += re * re + im * im;
+                    }
+                    self.learn_acc[k] += p;
+                }
+                self.learn_frames_done += 1;
+                if self.learn_frames_done >= self.learn_frames_total {
+                    let inv = 1.25 / (self.learn_frames_done.max(1) as f32);
+                    for k in 0..bins {
+                        self.noise_psd[k] = self.learn_acc[k] * inv;
+                        self.smooth_gain[k] = 1.0;
+                    }
+                    self.learning = false;
+                    self.has_profile = true;
+                }
+            }
+        } else if self.has_profile {
+            let strength = strength.clamp(0.0, 1.0);
+            let alpha = 0.6 + strength * 2.2;
+            let floor_gain = db_to_linear(-max_cut_db.clamp(0.0, 30.0));
+
+            for k in 0..bins {
+                let mut p = 0.0_f32;
+                for ch in 0..4 {
+                    let re = self.fft_re[ch][k];
+                    let im = self.fft_im[ch][k];
+                    p += re * re + im * im;
+                }
+                let n_psd = self.noise_psd[k];
+                let g = if p <= 1e-18 {
+                    floor_gain
+                } else {
+                    ((p - alpha * n_psd) / p).clamp(floor_gain, 1.0)
+                };
+                self.raw_gain[k] = g;
+            }
+
+            for k in 0..bins {
+                let g_prev = if k > 0 {
+                    self.raw_gain[k - 1]
+                } else {
+                    self.raw_gain[k]
+                };
+                let g_curr = self.raw_gain[k];
+                let g_next = if k + 1 < bins {
+                    self.raw_gain[k + 1]
+                } else {
+                    self.raw_gain[k]
+                };
+                let g_freq = 0.20 * g_prev + 0.60 * g_curr + 0.20 * g_next;
+
+                let prev = self.smooth_gain[k];
+                let coeff = if g_freq > prev { 0.68 } else { 0.20 };
+                let g_final = prev + (g_freq - prev) * coeff;
+                self.smooth_gain[k] = g_final;
+
+                // Multiply all 4 B-Format channels by the EXACT same scalar gain -> 100% spatial preservation
+                for ch in 0..4 {
+                    self.fft_re[ch][k] *= g_final;
+                    self.fft_im[ch][k] *= g_final;
+                    if k > 0 && k < n / 2 {
+                        let mirror = n - k;
+                        self.fft_re[ch][mirror] *= g_final;
+                        self.fft_im[ch][mirror] *= g_final;
+                    }
+                }
+            }
+        }
+
+        for ch in 0..4 {
+            StereoSpectralDenoiser::fft_in_place(
+                &mut self.fft_re[ch],
+                &mut self.fft_im[ch],
+                &self.bit_rev,
+                &self.twiddles_re,
+                &self.twiddles_im,
+                true,
+            );
+            self.out_buf[ch].copy_within(hop..n, 0);
+            self.out_buf[ch][hop..n].fill(0.0);
+            for i in 0..n {
+                let y = self.fft_re[ch][i] * self.window[i];
+                self.out_buf[ch][i] += if y.is_finite() { y } else { 0.0 };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +716,58 @@ mod tests {
             (rms_l / rms_r - 2.0).abs() < 0.15,
             "expected stereo L/R ratio ~2.0 preserved, got {}",
             rms_l / rms_r
+        );
+    }
+
+    #[test]
+    fn bformat_denoiser_suppresses_noise_and_preserves_doa_ratio() {
+        let sr = 48_000.0;
+        let mut den = BFormatSpectralDenoiser::new(sr);
+
+        let mut seed: u32 = 0x9E37_79B9;
+        let mut next_noise = || -> f32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let u = ((seed >> 8) as f32) / 16_777_216.0;
+            (u * 2.0 - 1.0) * 0.015
+        };
+
+        // Learn directional fan noise coming from +Y (left)
+        for _ in 0..96_000 {
+            let n = next_noise();
+            let _ = den.process([n, n, 0.2 * n, -0.3 * n], true, 0.85, 20.0, 1);
+        }
+        assert_eq!(den.status_code(), 101);
+
+        // Verify stationary noise reduction on W
+        let mut in_sq = 0.0_f32;
+        let mut out_sq = 0.0_f32;
+        for i in 0..16_000 {
+            let n = next_noise();
+            let y = den.process([n, n, 0.2 * n, -0.3 * n], true, 0.85, 20.0, 1);
+            if i >= 4_000 {
+                in_sq += n * n;
+                out_sq += y[0] * y[0];
+            }
+        }
+        let red_db = 10.0 * (in_sq / out_sq.max(1e-12)).log10();
+        assert!(red_db > 10.0, "expected >10 dB B-format noise cut, got {red_db:.1} dB");
+
+        // Verify a voice plane wave from (+X, +0.5Y) preserves X/Y directional ratio
+        let mut x_sq = 0.0_f32;
+        let mut y_sq = 0.0_f32;
+        for i in 0..12_000 {
+            let v = (2.0 * PI * 500.0 * i as f32 / sr).sin() * 0.35;
+            let n = next_noise();
+            let out = den.process([v + n, 0.5 * v + n, 0.2 * n, v - 0.3 * n], true, 0.85, 20.0, 1);
+            if i >= 4_000 {
+                y_sq += out[1] * out[1];
+                x_sq += out[3] * out[3];
+            }
+        }
+        let ratio = (x_sq / y_sq.max(1e-12)).sqrt();
+        assert!(
+            (ratio - 2.0).abs() < 0.15,
+            "expected B-Format X/Y ratio ~2.0 preserved, got {ratio:.2}"
         );
     }
 }

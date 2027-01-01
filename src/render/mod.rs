@@ -602,6 +602,7 @@ pub struct Viewport3DCallback {
     pub camera: OrbitCamera,
     pub width_px: u32,
     pub height_px: u32,
+    pub dark_mode: bool,
     pub params: DspParams,
     pub telemetry: Telemetry,
 }
@@ -737,7 +738,11 @@ impl Viewport3DCallback {
         alpha_tris.clear();
 
         // 1. Subtle floor reference grid (z = -1.2)
-        let grid_color = [0.22, 0.25, 0.30, 0.40];
+        let grid_color = if self.dark_mode {
+            [0.22, 0.25, 0.30, 0.40]
+        } else {
+            [0.38, 0.42, 0.48, 0.45]
+        };
         let z_floor = -1.2;
         for i in -4..=4 {
             let t = i as f32 * 0.45;
@@ -746,15 +751,28 @@ impl Viewport3DCallback {
         }
 
         // 2. Translucent equatorial XY plane disc + concentric range rings (r = 0.55, 1.1)
+        let (disc_col, outer_ring, inner_ring) = if self.dark_mode {
+            (
+                [0.16, 0.20, 0.28, 0.10],
+                [0.42, 0.48, 0.58, 0.55],
+                [0.30, 0.35, 0.44, 0.30],
+            )
+        } else {
+            (
+                [0.28, 0.34, 0.42, 0.08],
+                [0.30, 0.35, 0.44, 0.55],
+                [0.42, 0.46, 0.54, 0.38],
+            )
+        };
         let ring_segments = 64;
         for i in 0..ring_segments {
             let a0 = (i as f32 / ring_segments as f32) * TAU;
             let a1 = ((i + 1) as f32 / ring_segments as f32) * TAU;
             let p0 = Vec3::new(a0.cos(), a0.sin(), 0.0);
             let p1 = Vec3::new(a1.cos(), a1.sin(), 0.0);
-            push_tri(alpha_tris, Vec3::ZERO, p0 * 1.1, p1 * 1.1, [0.16, 0.20, 0.28, 0.10]);
-            push_line(lines, p0 * 1.1, p1 * 1.1, [0.42, 0.48, 0.58, 0.55]);
-            push_line(lines, p0 * 0.55, p1 * 0.55, [0.30, 0.35, 0.44, 0.30]);
+            push_tri(alpha_tris, Vec3::ZERO, p0 * 1.1, p1 * 1.1, disc_col);
+            push_line(lines, p0 * 1.1, p1 * 1.1, outer_ring);
+            push_line(lines, p0 * 0.55, p1 * 0.55, inner_ring);
         }
 
         // Solid "Front (+X)" chevron on the outer azimuth ring
@@ -826,8 +844,19 @@ impl Viewport3DCallback {
             let dir = self.telemetry.doa_dir.normalize_or_zero();
             let doa_len = 0.60 + self.telemetry.doa_strength * 0.95;
             let doa_tip = dir * doa_len;
-            let doa_col = [1.0, 0.92, 0.20, 1.0];
-            let doa_shadow = [1.0, 0.85, 0.20, 0.55];
+            let (doa_col, doa_shadow, doa_ray) = if self.dark_mode {
+                (
+                    [1.0, 0.92, 0.20, 1.0],
+                    [1.0, 0.85, 0.20, 0.55],
+                    [1.0, 0.85, 0.20, 0.40],
+                )
+            } else {
+                (
+                    [0.92, 0.56, 0.04, 1.0],
+                    [0.85, 0.50, 0.04, 0.60],
+                    [0.85, 0.50, 0.04, 0.45],
+                )
+            };
 
             push_arrow_3d(solid_tris, Vec3::ZERO, doa_tip, 0.020, 0.16, 0.052, doa_col);
             push_drop_line(lines, doa_tip, 0.0, doa_shadow);
@@ -835,7 +864,7 @@ impl Viewport3DCallback {
                 lines,
                 Vec3::ZERO,
                 Vec3::new(doa_tip.x, doa_tip.y, 0.0),
-                [1.0, 0.85, 0.20, 0.40],
+                doa_ray,
             );
         }
 
@@ -1018,18 +1047,29 @@ impl egui_wgpu::CallbackTrait for Viewport3DCallback {
         }
 
         if let Some(targets) = res.targets.as_ref() {
+            let clear_col = if self.dark_mode {
+                wgpu::Color {
+                    r: 0.025,
+                    g: 0.030,
+                    b: 0.045,
+                    a: 1.0,
+                }
+            } else {
+                // Soft CAD studio light-gray backdrop in Light Mode
+                wgpu::Color {
+                    r: 0.64,
+                    g: 0.67,
+                    b: 0.72,
+                    a: 1.0,
+                }
+            };
             let mut rpass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ambisonic_3d_offscreen_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &targets.color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.025,
-                            g: 0.030,
-                            b: 0.045,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_col),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
