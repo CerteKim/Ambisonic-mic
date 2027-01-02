@@ -92,7 +92,7 @@ pub struct AmbisonicApp {
     dragging_eq_band: Option<usize>,
     dragging_stage_item: Option<u8>,
     core_collapsed: [bool; 5],
-    fx_collapsed: [bool; 11],
+    fx_collapsed: [bool; 12],
     show_3d: bool,
     show_spectrum: bool,
     show_deck: bool,
@@ -101,6 +101,10 @@ pub struct AmbisonicApp {
     wf_edge_fade_width: f32,
     osc_enabled: bool,
     osc_port: u16,
+    osc_mappings: Vec<crate::osc::OscMapping>,
+    osc_offsets: crate::osc::OscOffsets,
+    osc_debug_filter: String,
+    effective_params: DspParams,
     osc: crate::osc::OscServer,
     show_settings: bool,
     deck_roots: Vec<(String, PathBuf)>,
@@ -148,6 +152,7 @@ impl AmbisonicApp {
             }
         }
         let mut audio = AudioEngine::new(cfg.backend);
+        audio.buffer_mode = cfg.buffer_mode;
         audio.apply_saved_devices(
             cfg.input_device.as_deref(),
             cfg.output_device.as_deref(),
@@ -229,6 +234,10 @@ impl AmbisonicApp {
             wf_edge_fade_width: cfg.wf_edge_fade_width,
             osc_enabled: cfg.osc_enabled,
             osc_port: cfg.osc_port,
+            osc_mappings: cfg.osc_mappings,
+            osc_offsets: crate::osc::OscOffsets::default(),
+            osc_debug_filter: String::new(),
+            effective_params: DspParams::default(),
             osc: crate::osc::OscServer::new(),
             show_settings: false,
             deck_roots,
@@ -290,6 +299,7 @@ impl AmbisonicApp {
                 language: self.language,
                 theme: self.theme,
                 backend: self.audio.backend,
+                buffer_mode: self.audio.buffer_mode,
                 input_device,
                 output_device,
                 monitor_device,
@@ -303,6 +313,7 @@ impl AmbisonicApp {
             wf_edge_fade_width: self.wf_edge_fade_width,
             osc_enabled: self.osc_enabled,
             osc_port: self.osc_port,
+            osc_mappings: self.osc_mappings.clone(),
             deck_play_mode: self.deck_play_mode,
             deck_brake_sec: self.deck_brake_sec,
             deck_last_folder: self
@@ -1661,7 +1672,7 @@ impl AmbisonicApp {
                         ui.add_space(2.0);
 
                         ui.vertical(|ui| {
-                            ui.add_space(8.0);
+                            ui.add_space(2.0);
                             egui::ComboBox::from_id_salt("deck_pitch_mode_cb")
                                 .selected_text(lang.deck_pitch_mode_label(self.params.deck_pitch_mode))
                                 .width(124.0)
@@ -1675,7 +1686,8 @@ impl AmbisonicApp {
                                         );
                                     }
                                 });
-                            ui.add_space(6.0);
+                            ui.add_space(3.0);
+                            ui.checkbox(&mut self.params.deck_route_to_main, s.deck_to_main);
                             ui.checkbox(&mut self.params.deck_route_to_monitor, s.deck_to_monitor);
                         });
                     });
@@ -2520,6 +2532,20 @@ impl AmbisonicApp {
                         ui.selectable_value(&mut self.audio.selected_monitor, Some(idx), label);
                     }
                 });
+
+            let buf_label = |m: crate::audio::AudioBufferMode| match m {
+                crate::audio::AudioBufferMode::LowLatency => s.buf_mode_low,
+                crate::audio::AudioBufferMode::Balanced => s.buf_mode_balanced,
+                crate::audio::AudioBufferMode::HighLoad => s.buf_mode_high,
+            };
+            egui::ComboBox::from_label(s.lbl_buffer_mode)
+                .selected_text(buf_label(self.audio.buffer_mode))
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for m in crate::audio::AudioBufferMode::ALL {
+                        ui.selectable_value(&mut self.audio.buffer_mode, m, buf_label(m));
+                    }
+                });
         });
 
         ui.add_space(8.0);
@@ -2683,11 +2709,13 @@ impl AmbisonicApp {
                 }
             }
         });
+    }
 
-        // OSC Remote Control (UDP Receiver)
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(4.0);
+    /// Dedicated second column inside the Settings window: OSC UDP Receiver + Live Per-Address Debug Monitor.
+    fn draw_osc_settings_column(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let s = self.language.strings();
+        let dark = ui.visuals().dark_mode;
+
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(s.sec_osc).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2720,8 +2748,10 @@ impl AmbisonicApp {
                 ui.label(egui::RichText::new(status_txt).small().color(status_col));
             });
         });
-        ui.add_space(3.0);
+
+        ui.add_space(4.0);
         ui.checkbox(&mut self.osc_enabled, s.chk_osc_enabled);
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(s.lbl_osc_port);
             let mut port_i32 = self.osc_port as i32;
@@ -2735,28 +2765,281 @@ impl AmbisonicApp {
             {
                 self.osc_port = port_i32.clamp(1024, 65535) as u16;
             }
-            if self.osc.rx_count > 0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}: {} | {}: {}",
-                            s.osc_rx_count, self.osc.rx_count, s.osc_last_msg, self.osc.last_summary
-                        ))
-                        .small()
-                        .monospace()
-                        .color(if dark {
-                            egui::Color32::from_gray(165)
-                        } else {
-                            egui::Color32::from_gray(90)
-                        }),
-                    );
-                });
-            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!("{}: {}", s.osc_rx_count, self.osc.rx_count))
+                    .small()
+                    .monospace()
+                    .color(if dark {
+                        egui::Color32::from_gray(165)
+                    } else {
+                        egui::Color32::from_gray(90)
+                    }),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(s.osc_debug_clear).clicked() {
+                    self.osc.clear_debug();
+                    self.osc_offsets.reset();
+                }
+                let pause_lbl = if self.osc.debug_paused {
+                    s.osc_debug_resume
+                } else {
+                    s.osc_debug_pause
+                };
+                if ui
+                    .selectable_label(self.osc.debug_paused, egui::RichText::new(pause_lbl).small())
+                    .clicked()
+                {
+                    self.osc.debug_paused = !self.osc.debug_paused;
+                }
+            });
         });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(s.osc_debug_title)
+                    .small()
+                    .color(if dark {
+                        egui::Color32::from_gray(160)
+                    } else {
+                        egui::Color32::from_gray(90)
+                    }),
+            );
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.osc_debug_filter)
+                .hint_text(s.osc_filter_hint)
+                .desired_width(ui.available_width() - 4.0),
+        );
+        ui.add_space(2.0);
+
+        let dbg_bg = if dark {
+            egui::Color32::from_rgb(14, 17, 22)
+        } else {
+            egui::Color32::from_rgb(244, 246, 250)
+        };
+        let filter_q = self.osc_debug_filter.trim().to_ascii_lowercase();
+        egui::Frame::group(ui.style()).fill(dbg_bg).show(ui, |ui| {
+            let table_w = ui.available_width();
+            ui.set_width(table_w);
+            egui::ScrollArea::vertical()
+                .id_salt("osc_debug_table_scroll")
+                .min_scrolled_height(145.0)
+                .max_height(185.0)
+                .show(ui, |ui| {
+                    if self.osc.debug_table.is_empty() {
+                        ui.label(
+                            egui::RichText::new(s.osc_debug_empty)
+                                .small()
+                                .color(egui::Color32::from_gray(130)),
+                        );
+                    } else {
+                        let matched_col = if dark {
+                            egui::Color32::from_rgb(95, 225, 145)
+                        } else {
+                            egui::Color32::from_rgb(16, 132, 68)
+                        };
+                        let unmapped_col = if dark {
+                            egui::Color32::from_rgb(235, 175, 85)
+                        } else {
+                            egui::Color32::from_rgb(175, 110, 15)
+                        };
+                        let val_col = if dark {
+                            egui::Color32::from_rgb(140, 210, 255)
+                        } else {
+                            egui::Color32::from_rgb(25, 95, 165)
+                        };
+
+                        let right_cols_w = 136.0_f32;
+                        let addr_col_w = (ui.available_width() - right_cols_w - 22.0).max(90.0);
+
+                        let mut add_map_addr: Option<String> = None;
+                        for (addr, entry) in &self.osc.debug_table {
+                            if !filter_q.is_empty()
+                                && !addr.to_ascii_lowercase().contains(&filter_q)
+                            {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                let (dot, col) = if entry.matched {
+                                    ("●", matched_col)
+                                } else {
+                                    ("○", unmapped_col)
+                                };
+                                ui.label(egui::RichText::new(dot).small().color(col));
+
+                                // Fixed-width truncated address column so long paths NEVER overlap values
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(addr_col_w, 18.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(addr).small().monospace(),
+                                            )
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if resp.clicked() {
+                                            ctx.copy_text(addr.clone());
+                                        }
+                                    },
+                                );
+
+                                // Non-overlapping right-aligned value + count + +Map strip
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button(
+                                                egui::RichText::new(s.osc_map_btn).small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            add_map_addr = Some(addr.clone());
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("×{}", entry.count))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(egui::Color32::from_gray(120)),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&entry.value)
+                                                    .small()
+                                                    .monospace()
+                                                    .color(val_col),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                        if let Some(addr) = add_map_addr {
+                            self.osc_mappings.push(crate::osc::OscMapping {
+                                source_addr: addr,
+                                target: crate::osc::OscTarget::AmbiYaw,
+                                in_min: -1.0,
+                                in_max: 1.0,
+                                damping: 0.35,
+                                smoothed_unit: None,
+                            });
+                        }
+                    }
+                });
+        });
+
+        // Custom OSC Address Mappings (for fixed-address senders like Data OSC / head trackers)
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(s.osc_map_title)
+                .small()
+                .color(if dark {
+                    egui::Color32::from_gray(160)
+                } else {
+                    egui::Color32::from_gray(90)
+                }),
+        );
+        ui.add_space(2.0);
+        egui::Frame::group(ui.style()).fill(dbg_bg).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt("osc_mappings_scroll")
+                .max_height(130.0)
+                .show(ui, |ui| {
+                    if self.osc_mappings.is_empty() {
+                        ui.label(
+                            egui::RichText::new(s.osc_map_empty)
+                                .small()
+                                .color(egui::Color32::from_gray(130)),
+                        );
+                    } else {
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, m) in self.osc_mappings.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut m.source_addr)
+                                        .desired_width(135.0)
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                                ui.label("→");
+                                egui::ComboBox::from_id_salt(("osc_map_tgt", idx))
+                                    .selected_text(m.target.label())
+                                    .width(126.0)
+                                    .truncate()
+                                    .show_ui(ui, |ui| {
+                                        for t in crate::osc::OscTarget::ALL {
+                                            ui.selectable_value(&mut m.target, t, t.label());
+                                        }
+                                    });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new("In:")
+                                        .small()
+                                        .color(egui::Color32::from_gray(140)),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut m.in_min)
+                                        .speed(0.05)
+                                        .fixed_decimals(2),
+                                );
+                                ui.label("~");
+                                ui.add(
+                                    egui::DragValue::new(&mut m.in_max)
+                                        .speed(0.05)
+                                        .fixed_decimals(2),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(s.osc_damping_lbl)
+                                        .small()
+                                        .color(egui::Color32::from_gray(140)),
+                                );
+                                let mut damp_pct = m.damping * 100.0;
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut damp_pct)
+                                            .range(0.0..=95.0)
+                                            .speed(1.0)
+                                            .suffix("%")
+                                            .fixed_decimals(0),
+                                    )
+                                    .changed()
+                                {
+                                    m.damping = (damp_pct / 100.0).clamp(0.0, 0.95);
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
+                        if let Some(idx) = remove_idx {
+                            self.osc_mappings.remove(idx);
+                            self.osc_offsets.reset();
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
         ui.collapsing(s.osc_help_title, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("osc_addr_ref_scroll")
-                .max_height(150.0)
+                .max_height(130.0)
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(
@@ -2775,10 +3058,10 @@ impl AmbisonicApp {
                              /fx/autotune{,/speed,/mix} | /fx/voice_changer{,/pitch,/formant,/robot}\n\
                              /fx/comp{,/threshold,/makeup} | /fx/exciter{,/warmth,/air}\n\
                              /fx/echo{,/wet,/time,/feedback} | /fx/reverb{,/wet,/size,/decay}\n\
-                             /fx/ducking{,/depth}\n\
+                             /fx/limiter{,/ceiling,/drive} | /fx/ducking{,/depth}\n\
                              /deck/play, pause, toggle, stop, next, prev, brake\n\
                              /deck/gain (-60..6) | /deck/pitch (-12..12) | /deck/vocal_remove (0..1)\n\
-                             /deck/seek (0..1) | /deck/monitor",
+                             /deck/seek (0..1) | /deck/main_out | /deck/monitor",
                         )
                         .small()
                         .monospace(),
@@ -2787,438 +3070,464 @@ impl AmbisonicApp {
         });
     }
 
-    /// Dispatch a single incoming OSC 1.0 message into live DSP parameters or Deck transport.
-    fn apply_osc_message(&mut self, msg: &crate::osc::OscMessage) {
-        let p = &mut self.params;
+    /// Dispatch a single incoming OSC 1.0 message as a non-destructive offset on top of base `self.params`.
+    /// Returns `true` if the address matched a supported parameter or command.
+    fn apply_osc_message(&mut self, msg: &crate::osc::OscMessage) -> bool {
+        let o = &mut self.osc_offsets;
         match msg.addr.as_str() {
-            // --- Mic & Mixer ---
+            // --- Mic & Mixer (additive offsets / temporary overrides) ---
             "/mic/gain" => {
                 if let Some(v) = msg.f32(0) {
-                    p.output_gain_db = v.clamp(-24.0, 24.0);
+                    o.output_gain_db = v.clamp(-24.0, 24.0);
                 }
             }
             "/mic/mute" => {
                 if let Some(b) = msg.bool(0) {
-                    p.muted = b;
+                    o.muted = Some(b);
                 } else {
-                    p.muted = !p.muted;
+                    let cur = o.muted.unwrap_or(self.params.muted);
+                    o.muted = Some(!cur);
                 }
             }
             "/mic/hpf" => {
                 if let Some(b) = msg.bool(0) {
-                    p.hpf_enabled = b;
+                    o.hpf_enabled = Some(b);
                 }
             }
             "/mic/trim/1" => {
                 if let Some(v) = msg.f32(0) {
-                    p.channel_trim_db[0] = v.clamp(-18.0, 18.0);
+                    o.channel_trim_db[0] = v.clamp(-18.0, 18.0);
                 }
             }
             "/mic/trim/2" => {
                 if let Some(v) = msg.f32(0) {
-                    p.channel_trim_db[1] = v.clamp(-18.0, 18.0);
+                    o.channel_trim_db[1] = v.clamp(-18.0, 18.0);
                 }
             }
             "/mic/trim/3" => {
                 if let Some(v) = msg.f32(0) {
-                    p.channel_trim_db[2] = v.clamp(-18.0, 18.0);
+                    o.channel_trim_db[2] = v.clamp(-18.0, 18.0);
                 }
             }
             "/mic/trim/4" => {
                 if let Some(v) = msg.f32(0) {
-                    p.channel_trim_db[3] = v.clamp(-18.0, 18.0);
+                    o.channel_trim_db[3] = v.clamp(-18.0, 18.0);
                 }
             }
             "/mic/trim_l" => {
                 if let Some(v) = msg.f32(0) {
-                    p.output_lr_trim_db[0] = v.clamp(-24.0, 12.0);
+                    o.output_lr_trim_db[0] = v.clamp(-24.0, 12.0);
                 }
             }
             "/mic/trim_r" => {
                 if let Some(v) = msg.f32(0) {
-                    p.output_lr_trim_db[1] = v.clamp(-24.0, 12.0);
+                    o.output_lr_trim_db[1] = v.clamp(-24.0, 12.0);
                 }
             }
             "/monitor/enabled" => {
                 if let Some(b) = msg.bool(0) {
-                    p.monitor_enabled = b;
+                    o.monitor_enabled = Some(b);
                 } else {
-                    p.monitor_enabled = !p.monitor_enabled;
+                    let cur = o.monitor_enabled.unwrap_or(self.params.monitor_enabled);
+                    o.monitor_enabled = Some(!cur);
                 }
             }
             "/monitor/gain" => {
                 if let Some(v) = msg.f32(0) {
-                    p.monitor_gain_db = v.clamp(-36.0, 12.0);
+                    o.monitor_gain_db = v.clamp(-36.0, 12.0);
                 }
             }
             "/app/enabled" => {
                 if let Some(b) = msg.bool(0) {
-                    p.app_capture_enabled = b;
+                    o.app_capture_enabled = Some(b);
                 }
             }
             "/app/gain" => {
                 if let Some(v) = msg.f32(0) {
-                    p.app_capture_gain_db = v.clamp(-60.0, 6.0);
+                    o.app_capture_gain_db = v.clamp(-60.0, 6.0);
                 }
             }
             "/app/pitch" => {
                 if let Some(v) = msg.f32(0) {
-                    p.app_pitch_semi = v.clamp(-12.0, 12.0);
+                    o.app_pitch_semi = v.clamp(-12.0, 12.0);
                 }
             }
             "/app/vocal_remove" => {
                 if let Some(v) = msg.f32(0) {
-                    p.app_vocal_remove = v.clamp(0.0, 1.0);
+                    o.app_vocal_remove = v.clamp(-1.0, 1.0);
                 }
             }
             "/app/monitor" => {
                 if let Some(b) = msg.bool(0) {
-                    p.app_route_to_monitor = b;
+                    o.app_route_to_monitor = Some(b);
                 }
             }
 
-            // --- Ambisonic 3D Orientation & Spatial FX ---
+            // --- Ambisonic 3D Orientation & Spatial FX (additive offsets) ---
             "/ambisonic/yaw" => {
                 if let Some(v) = msg.f32(0) {
-                    p.yaw_deg = v.clamp(-180.0, 180.0);
+                    o.yaw_deg = v.clamp(-180.0, 180.0);
                 }
             }
             "/ambisonic/pitch" => {
                 if let Some(v) = msg.f32(0) {
-                    p.pitch_deg = v.clamp(-90.0, 90.0);
+                    o.pitch_deg = v.clamp(-90.0, 90.0);
                 }
             }
             "/ambisonic/roll" => {
                 if let Some(v) = msg.f32(0) {
-                    p.roll_deg = v.clamp(-180.0, 180.0);
+                    o.roll_deg = v.clamp(-180.0, 180.0);
                 }
             }
             "/ambisonic/orientation" => {
                 if let Some(y) = msg.f32(0) {
-                    p.yaw_deg = y.clamp(-180.0, 180.0);
+                    o.yaw_deg = y.clamp(-180.0, 180.0);
                 }
                 if let Some(pt) = msg.f32(1) {
-                    p.pitch_deg = pt.clamp(-90.0, 90.0);
+                    o.pitch_deg = pt.clamp(-90.0, 90.0);
                 }
                 if let Some(r) = msg.f32(2) {
-                    p.roll_deg = r.clamp(-180.0, 180.0);
+                    o.roll_deg = r.clamp(-180.0, 180.0);
                 }
             }
             "/ambisonic/angle" => {
                 if let Some(v) = msg.f32(0) {
-                    p.stereo_angle_deg = v.clamp(10.0, 180.0);
+                    o.stereo_angle_deg = v.clamp(-180.0, 180.0);
                 }
             }
             "/ambisonic/directivity" => {
                 if let Some(v) = msg.f32(0) {
-                    p.directivity = v.clamp(0.0, 1.0);
+                    o.directivity = v.clamp(-1.0, 1.0);
                 }
             }
             "/ambisonic/width" => {
                 if let Some(v) = msg.f32(0) {
-                    p.stereo_width = v.clamp(0.0, 3.0);
+                    o.stereo_width = v.clamp(-3.0, 3.0);
                 }
             }
             "/ambisonic/z_suppress" => {
                 if let Some(v) = msg.f32(0) {
-                    p.ambi_z_suppress = v.clamp(0.0, 1.0);
+                    o.ambi_z_suppress = v.clamp(-1.0, 1.0);
                 }
             }
             "/ambisonic/focus/enabled" => {
                 if let Some(b) = msg.bool(0) {
-                    p.ambi_focus_enabled = b;
+                    o.ambi_focus_enabled = Some(b);
                 }
             }
             "/ambisonic/focus/az" => {
                 if let Some(v) = msg.f32(0) {
-                    p.ambi_focus_az_deg = v.clamp(-180.0, 180.0);
+                    o.ambi_focus_az_deg = v.clamp(-180.0, 180.0);
                 }
             }
             "/ambisonic/focus/el" => {
                 if let Some(v) = msg.f32(0) {
-                    p.ambi_focus_el_deg = v.clamp(-90.0, 90.0);
+                    o.ambi_focus_el_deg = v.clamp(-90.0, 90.0);
                 }
             }
             "/ambisonic/focus/amount" => {
                 if let Some(v) = msg.f32(0) {
-                    p.ambi_focus_amount = v.clamp(0.0, 1.0);
+                    o.ambi_focus_amount = v.clamp(-1.0, 1.0);
                 }
             }
             "/ambisonic/null/enabled" => {
                 if let Some(b) = msg.bool(0) {
-                    p.ambi_null_enabled = b;
+                    o.ambi_null_enabled = Some(b);
                 }
             }
             "/ambisonic/null/az" => {
                 if let Some(v) = msg.f32(0) {
-                    p.ambi_null_az_deg = v.clamp(-180.0, 180.0);
+                    o.ambi_null_az_deg = v.clamp(-180.0, 180.0);
                 }
             }
             "/ambisonic/null/el" => {
                 if let Some(v) = msg.f32(0) {
-                    p.ambi_null_el_deg = v.clamp(-90.0, 90.0);
+                    o.ambi_null_el_deg = v.clamp(-90.0, 90.0);
                 }
             }
             "/ambisonic/null/depth" => {
                 if let Some(v) = msg.f32(0) {
-                    p.ambi_null_depth = v.clamp(0.0, 1.0);
+                    o.ambi_null_depth = v.clamp(-1.0, 1.0);
                 }
             }
 
-            // --- Mono -> Binaural 2D Spatializer ---
+            // --- Mono -> Binaural 2D Spatializer (additive offsets) ---
             "/binaural/enabled" => {
                 if let Some(b) = msg.bool(0) {
-                    p.mono_spatial_enabled = b;
+                    o.mono_spatial_enabled = Some(b);
                 } else {
-                    p.mono_spatial_enabled = !p.mono_spatial_enabled;
+                    let cur = o
+                        .mono_spatial_enabled
+                        .unwrap_or(self.params.mono_spatial_enabled);
+                    o.mono_spatial_enabled = Some(!cur);
                 }
             }
             "/binaural/src_x" => {
                 if let Some(v) = msg.f32(0) {
-                    p.mono_src_x = v.clamp(-2.5, 2.5);
+                    o.mono_src_x = v.clamp(-2.5, 2.5);
                 }
             }
             "/binaural/src_y" => {
                 if let Some(v) = msg.f32(0) {
-                    p.mono_src_y = v.clamp(-2.5, 2.5);
+                    o.mono_src_y = v.clamp(-2.5, 2.5);
                 }
             }
             "/binaural/src_xy" => {
                 if let Some(x) = msg.f32(0) {
-                    p.mono_src_x = x.clamp(-2.5, 2.5);
+                    o.mono_src_x = x.clamp(-2.5, 2.5);
                 }
                 if let Some(y) = msg.f32(1) {
-                    p.mono_src_y = y.clamp(-2.5, 2.5);
+                    o.mono_src_y = y.clamp(-2.5, 2.5);
                 }
             }
             "/binaural/head_x" => {
                 if let Some(v) = msg.f32(0) {
-                    p.mono_head_x = v.clamp(-1.5, 1.5);
+                    o.mono_head_x = v.clamp(-1.5, 1.5);
                 }
             }
             "/binaural/head_y" => {
                 if let Some(v) = msg.f32(0) {
-                    p.mono_head_y = v.clamp(-1.5, 1.5);
+                    o.mono_head_y = v.clamp(-1.5, 1.5);
                 }
             }
             "/binaural/head_yaw" => {
                 if let Some(v) = msg.f32(0) {
-                    p.mono_head_yaw_deg = v.clamp(-180.0, 180.0);
+                    o.mono_head_yaw_deg = v.clamp(-180.0, 180.0);
                 }
             }
             "/binaural/ear_spacing" => {
                 if let Some(v) = msg.f32(0) {
-                    p.mono_ear_spacing_m = v.clamp(0.10, 0.36);
+                    o.mono_ear_spacing_m = v.clamp(-0.26, 0.26);
                 }
             }
             "/binaural/room" => {
                 if let Some(v) = msg.f32(0) {
-                    p.mono_room_amount = v.clamp(0.0, 1.0);
+                    o.mono_room_amount = v.clamp(-1.0, 1.0);
                 }
             }
 
-            // --- Output FX Toggles & Core Params ---
+            // --- Output FX Toggles & Core Params (additive offsets) ---
             "/fx/denoise" => {
                 if let Some(b) = msg.bool(0) {
-                    p.denoise_enabled = b;
+                    o.denoise_enabled = Some(b);
                 }
             }
             "/fx/denoise/learn" => {
                 if msg.is_trigger() {
-                    p.denoise_enabled = true;
-                    p.denoise_learn_seq = p.denoise_learn_seq.wrapping_add(1);
+                    self.params.denoise_enabled = true;
+                    self.params.denoise_learn_seq = self.params.denoise_learn_seq.wrapping_add(1);
                 }
             }
             "/fx/denoise/strength" => {
                 if let Some(v) = msg.f32(0) {
-                    p.denoise_strength = v.clamp(0.0, 1.0);
+                    o.denoise_strength = v.clamp(-1.0, 1.0);
                 }
             }
             "/fx/gate" => {
                 if let Some(b) = msg.bool(0) {
-                    p.gate_enabled = b;
+                    o.gate_enabled = Some(b);
                 }
             }
             "/fx/gate/threshold" => {
                 if let Some(v) = msg.f32(0) {
-                    p.gate_threshold_db = v.clamp(-80.0, -10.0);
+                    o.gate_threshold_db = v.clamp(-70.0, 70.0);
                 }
             }
             "/fx/dehiss" => {
                 if let Some(b) = msg.bool(0) {
-                    p.dehiss_enabled = b;
+                    o.dehiss_enabled = Some(b);
                 }
             }
             "/fx/eq" => {
                 if let Some(b) = msg.bool(0) {
-                    p.eq_enabled = b;
+                    o.eq_enabled = Some(b);
                 }
             }
             "/fx/eq/low" => {
                 if let Some(v) = msg.f32(0) {
-                    p.eq_low_db = v.clamp(-12.0, 12.0);
+                    o.eq_low_db = v.clamp(-12.0, 12.0);
                 }
             }
             "/fx/eq/mid" => {
                 if let Some(v) = msg.f32(0) {
-                    p.eq_mid_db = v.clamp(-12.0, 12.0);
+                    o.eq_mid_db = v.clamp(-12.0, 12.0);
                 }
             }
             "/fx/eq/high" => {
                 if let Some(v) = msg.f32(0) {
-                    p.eq_high_db = v.clamp(-12.0, 12.0);
+                    o.eq_high_db = v.clamp(-12.0, 12.0);
                 }
             }
             "/fx/eq/low_cut" => {
                 if let Some(v) = msg.f32(0) {
-                    p.eq_low_cut_hz = v.clamp(20.0, 400.0);
+                    o.eq_low_cut_hz = v.clamp(-380.0, 380.0);
                 }
             }
             "/fx/eq/high_cut" => {
                 if let Some(v) = msg.f32(0) {
-                    p.eq_high_cut_hz = v.clamp(3000.0, 20000.0);
+                    o.eq_high_cut_hz = v.clamp(-17000.0, 17000.0);
                 }
             }
             "/fx/deesser" => {
                 if let Some(b) = msg.bool(0) {
-                    p.deesser_enabled = b;
+                    o.deesser_enabled = Some(b);
                 }
             }
             "/fx/autotune" => {
                 if let Some(b) = msg.bool(0) {
-                    p.autotune_enabled = b;
+                    o.autotune_enabled = Some(b);
                 }
             }
             "/fx/autotune/speed" => {
                 if let Some(v) = msg.f32(0) {
-                    p.autotune_speed = v.clamp(0.0, 1.0);
+                    o.autotune_speed = v.clamp(-1.0, 1.0);
                 }
             }
             "/fx/autotune/mix" => {
                 if let Some(v) = msg.f32(0) {
-                    p.autotune_mix = v.clamp(0.0, 1.0);
+                    o.autotune_mix = v.clamp(-1.0, 1.0);
                 }
             }
             "/fx/voice_changer" => {
                 if let Some(b) = msg.bool(0) {
-                    p.vc_enabled = b;
+                    o.vc_enabled = Some(b);
                 }
             }
             "/fx/voice_changer/pitch" => {
                 if let Some(v) = msg.f32(0) {
-                    p.vc_pitch_semi = v.clamp(-12.0, 12.0);
+                    o.vc_pitch_semi = v.clamp(-12.0, 12.0);
                 }
             }
             "/fx/voice_changer/formant" => {
                 if let Some(v) = msg.f32(0) {
-                    p.vc_formant_semi = v.clamp(-12.0, 12.0);
+                    o.vc_formant_semi = v.clamp(-12.0, 12.0);
                 }
             }
             "/fx/voice_changer/robot" => {
                 if let Some(b) = msg.bool(0) {
-                    p.vc_robot = b;
+                    o.vc_robot = Some(b);
                 }
             }
             "/fx/comp" => {
                 if let Some(b) = msg.bool(0) {
-                    p.comp_enabled = b;
+                    o.comp_enabled = Some(b);
                 }
             }
             "/fx/comp/threshold" => {
                 if let Some(v) = msg.f32(0) {
-                    p.comp_threshold_db = v.clamp(-48.0, 0.0);
+                    o.comp_threshold_db = v.clamp(-48.0, 48.0);
                 }
             }
             "/fx/comp/makeup" => {
                 if let Some(v) = msg.f32(0) {
-                    p.comp_makeup_db = v.clamp(0.0, 18.0);
+                    o.comp_makeup_db = v.clamp(-18.0, 18.0);
                 }
             }
             "/fx/exciter" => {
                 if let Some(b) = msg.bool(0) {
-                    p.exciter_enabled = b;
+                    o.exciter_enabled = Some(b);
                 }
             }
             "/fx/exciter/warmth" => {
                 if let Some(v) = msg.f32(0) {
-                    p.exciter_warmth = v.clamp(0.0, 1.0);
+                    o.exciter_warmth = v.clamp(-1.0, 1.0);
                 }
             }
             "/fx/exciter/air" => {
                 if let Some(v) = msg.f32(0) {
-                    p.exciter_air = v.clamp(0.0, 1.0);
+                    o.exciter_air = v.clamp(-1.0, 1.0);
                 }
             }
             "/fx/echo" => {
                 if let Some(b) = msg.bool(0) {
-                    p.echo_enabled = b;
+                    o.echo_enabled = Some(b);
                 }
             }
             "/fx/echo/wet" => {
                 if let Some(v) = msg.f32(0) {
-                    p.echo_wet = v.clamp(0.0, 0.85);
+                    o.echo_wet = v.clamp(-0.85, 0.85);
                 }
             }
             "/fx/echo/time" => {
                 if let Some(v) = msg.f32(0) {
-                    p.echo_time_ms = v.clamp(40.0, 800.0);
+                    o.echo_time_ms = v.clamp(-760.0, 760.0);
                 }
             }
             "/fx/echo/feedback" => {
                 if let Some(v) = msg.f32(0) {
-                    p.echo_feedback = v.clamp(0.0, 0.82);
+                    o.echo_feedback = v.clamp(-0.82, 0.82);
                 }
             }
             "/fx/reverb" => {
                 if let Some(b) = msg.bool(0) {
-                    p.reverb_enabled = b;
+                    o.reverb_enabled = Some(b);
                 }
             }
             "/fx/reverb/wet" => {
                 if let Some(v) = msg.f32(0) {
-                    p.reverb_wet = v.clamp(0.0, 1.0);
+                    o.reverb_wet = v.clamp(-1.0, 1.0);
                 }
             }
             "/fx/reverb/size" => {
                 if let Some(v) = msg.f32(0) {
-                    p.reverb_room_size = v.clamp(0.2, 1.0);
+                    o.reverb_room_size = v.clamp(-0.8, 0.8);
                 }
             }
             "/fx/reverb/decay" => {
                 if let Some(v) = msg.f32(0) {
-                    p.reverb_decay_sec = v.clamp(0.2, 8.0);
+                    o.reverb_decay_sec = v.clamp(-7.8, 7.8);
+                }
+            }
+            "/fx/limiter" => {
+                if let Some(b) = msg.bool(0) {
+                    o.limiter_enabled = Some(b);
+                }
+            }
+            "/fx/limiter/ceiling" => {
+                if let Some(v) = msg.f32(0) {
+                    o.limiter_ceiling_db = v.clamp(-12.0, 12.0);
+                }
+            }
+            "/fx/limiter/drive" => {
+                if let Some(v) = msg.f32(0) {
+                    o.limiter_drive_db = v.clamp(-18.0, 18.0);
                 }
             }
             "/fx/ducking" => {
                 if let Some(b) = msg.bool(0) {
-                    p.duck_enabled = b;
+                    o.duck_enabled = Some(b);
                 }
             }
             "/fx/ducking/depth" => {
                 if let Some(v) = msg.f32(0) {
-                    p.duck_depth_db = v.clamp(0.0, 24.0);
+                    o.duck_depth_db = v.clamp(-24.0, 24.0);
                 }
             }
 
-            // --- Local Music Deck ---
+            // --- Local Music Deck (offsets + one-shot transport triggers) ---
             "/deck/gain" => {
                 if let Some(v) = msg.f32(0) {
-                    p.deck_gain_db = v.clamp(-60.0, 6.0);
+                    o.deck_gain_db = v.clamp(-60.0, 60.0);
                 }
             }
             "/deck/pitch" => {
                 if let Some(v) = msg.f32(0) {
-                    p.deck_pitch_semi = v.clamp(-12.0, 12.0);
+                    o.deck_pitch_semi = v.clamp(-12.0, 12.0);
                 }
             }
             "/deck/vocal_remove" => {
                 if let Some(v) = msg.f32(0) {
-                    p.deck_vocal_remove = v.clamp(0.0, 1.0);
+                    o.deck_vocal_remove = v.clamp(-1.0, 1.0);
                 }
             }
             "/deck/monitor" => {
                 if let Some(b) = msg.bool(0) {
-                    p.deck_route_to_monitor = b;
+                    o.deck_route_to_monitor = Some(b);
+                }
+            }
+            "/deck/main_out" => {
+                if let Some(b) = msg.bool(0) {
+                    o.deck_route_to_main = Some(b);
                 }
             }
             "/deck/play" => {
@@ -3277,8 +3586,137 @@ impl AmbisonicApp {
                     self.audio.deck.seek_fraction(v.clamp(0.0, 1.0));
                 }
             }
-            _ => {}
+            _ => return false,
         }
+        true
+    }
+
+    /// Apply any user-defined custom OSC address mappings (`osc_mappings`) as live damped offsets.
+    fn apply_custom_osc_mappings(&mut self, msg: &crate::osc::OscMessage) -> bool {
+        use crate::osc::OscTarget;
+        let mut any_matched = false;
+        let mut deck_toggle = false;
+        let mut deck_brake = false;
+        for m in &mut self.osc_mappings {
+            if m.source_addr != msg.addr {
+                continue;
+            }
+            any_matched = true;
+            match m.target {
+                OscTarget::AmbiYaw => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.yaw_deg = m.damped_offset_unit(raw) * 180.0;
+                    }
+                }
+                OscTarget::AmbiPitch => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.pitch_deg = m.damped_offset_unit(raw) * 90.0;
+                    }
+                }
+                OscTarget::AmbiRoll => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.roll_deg = m.damped_offset_unit(raw) * 180.0;
+                    }
+                }
+                OscTarget::BinauralSrcX => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.mono_src_x = m.damped_offset_unit(raw) * 2.0;
+                    }
+                }
+                OscTarget::BinauralSrcY => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.mono_src_y = m.damped_offset_unit(raw) * 2.0;
+                    }
+                }
+                OscTarget::BinauralHeadYaw => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.mono_head_yaw_deg = m.damped_offset_unit(raw) * 180.0;
+                    }
+                }
+                OscTarget::BinauralRoom => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.mono_room_amount = m.damped_offset_unit(raw);
+                    }
+                }
+                OscTarget::MicGain => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.output_gain_db = m.damped_offset_unit(raw) * 24.0;
+                    }
+                }
+                OscTarget::MicMute => {
+                    if let Some(b) = msg.bool(0) {
+                        self.osc_offsets.muted = Some(b);
+                    }
+                }
+                OscTarget::MonitorGain => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.monitor_gain_db = m.damped_offset_unit(raw) * 24.0;
+                    }
+                }
+                OscTarget::DeckGain => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.deck_gain_db = m.damped_offset_unit(raw) * 24.0;
+                    }
+                }
+                OscTarget::DeckPitch => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.deck_pitch_semi = m.damped_offset_unit(raw) * 12.0;
+                    }
+                }
+                OscTarget::DeckVocalRemove => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.deck_vocal_remove = m.damped_offset_unit(raw);
+                    }
+                }
+                OscTarget::DeckTogglePlay => {
+                    if msg.is_trigger() {
+                        deck_toggle = true;
+                    }
+                }
+                OscTarget::DeckBrake => {
+                    if msg.is_trigger() {
+                        deck_brake = true;
+                    }
+                }
+                OscTarget::ReverbWet => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.reverb_wet = m.damped_offset_unit(raw);
+                    }
+                }
+                OscTarget::EchoWet => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.echo_wet = m.damped_offset_unit(raw) * 0.85;
+                    }
+                }
+                OscTarget::VcPitch => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.vc_pitch_semi = m.damped_offset_unit(raw) * 12.0;
+                    }
+                }
+                OscTarget::VcFormant => {
+                    if let Some(raw) = msg.f32(0) {
+                        self.osc_offsets.vc_formant_semi = m.damped_offset_unit(raw) * 12.0;
+                    }
+                }
+            }
+        }
+        if deck_toggle {
+            if self.audio.deck.current_path().is_none() {
+                if let Some(first) = self.deck_tracks.first() {
+                    self.audio.deck.load_and_play(first.path.clone());
+                }
+            } else {
+                self.audio.deck.toggle_play_pause();
+            }
+        }
+        if deck_brake {
+            if self.audio.deck.is_playing() {
+                self.audio.deck.trigger_vinyl_brake(self.deck_brake_sec);
+            } else {
+                self.audio.deck.trigger_vinyl_spin_up(self.deck_brake_sec);
+            }
+        }
+        any_matched
     }
 
     /// Large tactile hardware-style circular Power button (`⏻`) for Start/Stop audio engine.
@@ -4182,25 +4620,30 @@ impl AmbisonicApp {
             self.dragging_stage_item = None;
         }
 
-        // Recompute visual positions after drag for zero-lag rendering
+        // Recompute visual positions using live effective params (Base + OSC Offset) for zero-lag feedback
+        let eff = if self.osc_enabled {
+            self.osc_offsets.apply_to(&self.params)
+        } else {
+            self.params.clone()
+        };
         let geo = compute_binaural_geometry(BinauralParams {
-            src_x: self.params.mono_src_x,
-            src_y: self.params.mono_src_y,
-            head_x: self.params.mono_head_x,
-            head_y: self.params.mono_head_y,
-            head_yaw_deg: self.params.mono_head_yaw_deg,
-            ear_spacing_m: self.params.mono_ear_spacing_m,
-            room_amount: self.params.mono_room_amount,
+            src_x: eff.mono_src_x,
+            src_y: eff.mono_src_y,
+            head_x: eff.mono_head_x,
+            head_y: eff.mono_head_y,
+            head_yaw_deg: eff.mono_head_yaw_deg,
+            ear_spacing_m: eff.mono_ear_spacing_m,
+            room_amount: eff.mono_room_amount,
         });
-        let head_pos = world_to_screen(self.params.mono_head_x, self.params.mono_head_y);
-        let src_pos = world_to_screen(self.params.mono_src_x, self.params.mono_src_y);
+        let head_pos = world_to_screen(eff.mono_head_x, eff.mono_head_y);
+        let src_pos = world_to_screen(eff.mono_src_x, eff.mono_src_y);
         let ear_l_vis = world_to_screen(
-            self.params.mono_head_x + (geo.ear_l[0] - self.params.mono_head_x) * ear_vis_scale,
-            self.params.mono_head_y + (geo.ear_l[1] - self.params.mono_head_y) * ear_vis_scale,
+            eff.mono_head_x + (geo.ear_l[0] - eff.mono_head_x) * ear_vis_scale,
+            eff.mono_head_y + (geo.ear_l[1] - eff.mono_head_y) * ear_vis_scale,
         );
         let ear_r_vis = world_to_screen(
-            self.params.mono_head_x + (geo.ear_r[0] - self.params.mono_head_x) * ear_vis_scale,
-            self.params.mono_head_y + (geo.ear_r[1] - self.params.mono_head_y) * ear_vis_scale,
+            eff.mono_head_x + (geo.ear_r[0] - eff.mono_head_x) * ear_vis_scale,
+            eff.mono_head_y + (geo.ear_r[1] - eff.mono_head_y) * ear_vis_scale,
         );
 
         let cyan = egui::Color32::from_rgb(65, 220, 235);
@@ -5189,6 +5632,10 @@ impl AmbisonicApp {
 
     fn draw_fx_comp_card(&mut self, ui: &mut egui::Ui) {
         let s = self.language.strings();
+        let dark = ui.visuals().dark_mode;
+        let gr_db = self.telemetry.comp_gr_db.clamp(0.0, 36.0);
+        let in_db = self.telemetry.comp_in_db;
+
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -5196,12 +5643,213 @@ impl AmbisonicApp {
                 if self.params.comp_enabled {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         Self::draw_fx_collapse_btn(ui, &mut self.fx_collapsed[7]);
+                        if gr_db > 0.1 {
+                            ui.label(
+                                egui::RichText::new(format!("GR -{gr_db:.1}dB"))
+                                    .small()
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(255, 130, 75)),
+                            );
+                        }
                     });
                 }
             });
             if self.params.comp_enabled && !self.fx_collapsed[7] {
                 ui.add_space(4.0);
+
+                // 1. Live Transfer Curve (Left) + Vertical GR Meter (Right)
+                let avail_w = ui.available_width().max(180.0);
+                let vis_h = 68.0_f32;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(avail_w, vis_h), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                let bg = if dark {
+                    egui::Color32::from_rgb(13, 16, 22)
+                } else {
+                    egui::Color32::from_rgb(54, 61, 72)
+                };
+                painter.rect_filled(rect, 4.0, bg);
+                painter.rect_stroke(
+                    rect,
+                    4.0,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        if dark {
+                            egui::Color32::from_gray(42)
+                        } else {
+                            egui::Color32::from_rgb(145, 154, 168)
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+
+                let gr_area_w = 54.0_f32;
+                let curve_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 6.0, rect.top() + 5.0),
+                    egui::pos2((rect.right() - gr_area_w - 6.0).max(rect.left() + 40.0), rect.bottom() - 5.0),
+                );
+                let db_min = -48.0_f32;
+                let db_max = 0.0_f32;
+                let db_to_x = |db: f32| {
+                    let t = ((db - db_min) / (db_max - db_min)).clamp(0.0, 1.0);
+                    curve_rect.left() + t * curve_rect.width()
+                };
+                let db_to_y = |db: f32| {
+                    let t = ((db - db_min) / (db_max - db_min)).clamp(0.0, 1.0);
+                    curve_rect.bottom() - t * curve_rect.height()
+                };
+
+                // Subtle 12 dB grid + 1:1 unity diagonal
+                let grid_col = egui::Color32::from_rgba_unmultiplied(150, 165, 185, 30);
+                for g_db in [-36.0, -24.0, -12.0] {
+                    let gx = db_to_x(g_db);
+                    let gy = db_to_y(g_db);
+                    painter.line_segment(
+                        [egui::pos2(gx, curve_rect.top()), egui::pos2(gx, curve_rect.bottom())],
+                        egui::Stroke::new(0.8_f32, grid_col),
+                    );
+                    painter.line_segment(
+                        [egui::pos2(curve_rect.left(), gy), egui::pos2(curve_rect.right(), gy)],
+                        egui::Stroke::new(0.8_f32, grid_col),
+                    );
+                }
+                painter.line_segment(
+                    [curve_rect.left_bottom(), curve_rect.right_top()],
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(170, 185, 205, 55)),
+                );
+
+                // Threshold vertical guide
+                let th_x = db_to_x(self.params.comp_threshold_db);
+                painter.line_segment(
+                    [egui::pos2(th_x, curve_rect.top()), egui::pos2(th_x, curve_rect.bottom())],
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 195, 75, 95)),
+                );
+
+                // Static compression transfer curve (with parallel mix reflected visually)
+                let steps = 48;
+                let mut pts = Vec::with_capacity(steps + 1);
+                let mix = self.params.comp_mix.clamp(0.0, 1.0);
+                for i in 0..=steps {
+                    let x_db = db_min + (i as f32 / steps as f32) * (db_max - db_min);
+                    let red = crate::dsp::fx::compressor_gain_reduction_db(
+                        x_db,
+                        self.params.comp_threshold_db,
+                        self.params.comp_ratio,
+                        self.params.comp_knee_db,
+                    );
+                    let y_db = (x_db - red * mix).clamp(db_min, db_max);
+                    pts.push(egui::pos2(db_to_x(x_db), db_to_y(y_db)));
+                }
+                painter.add(egui::Shape::line(
+                    pts,
+                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 195, 75)),
+                ));
+
+                // Live input/output operating point dot
+                if in_db > db_min + 0.5 {
+                    let live_out_db = (in_db - gr_db * mix).clamp(db_min, db_max);
+                    let dot_p = egui::pos2(db_to_x(in_db), db_to_y(live_out_db));
+                    let dot_col = if gr_db > 0.5 {
+                        egui::Color32::from_rgb(255, 120, 70)
+                    } else {
+                        egui::Color32::from_rgb(90, 225, 175)
+                    };
+                    painter.circle_filled(
+                        dot_p,
+                        5.0,
+                        egui::Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 70),
+                    );
+                    painter.circle_filled(dot_p, 2.8, dot_col);
+                }
+
+                // Right vertical GR bar (drops from top down, 0..-24 dB scale)
+                let gr_bar_x = rect.right() - gr_area_w + 4.0;
+                let gr_bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(gr_bar_x, rect.top() + 16.0),
+                    egui::pos2(gr_bar_x + 10.0, rect.bottom() - 6.0),
+                );
+                painter.rect_filled(gr_bar_rect, 2.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+                let gr_frac = (gr_db / 24.0).clamp(0.0, 1.0);
+                if gr_frac > 0.005 {
+                    let fill_h = gr_bar_rect.height() * gr_frac;
+                    let fill_rect = egui::Rect::from_min_max(
+                        gr_bar_rect.left_top(),
+                        egui::pos2(gr_bar_rect.right(), gr_bar_rect.top() + fill_h),
+                    );
+                    painter.rect_filled(fill_rect, 2.0, egui::Color32::from_rgb(255, 115, 65));
+                }
+                painter.text(
+                    egui::pos2(gr_bar_x, rect.top() + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    "GR",
+                    egui::FontId::monospace(9.5),
+                    egui::Color32::from_gray(165),
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 4.0, rect.center().y + 4.0),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("-{gr_db:.1}"),
+                    egui::FontId::monospace(10.0),
+                    if gr_db > 0.2 {
+                        egui::Color32::from_rgb(255, 145, 85)
+                    } else {
+                        egui::Color32::from_gray(145)
+                    },
+                );
+
+                ui.add_space(4.0);
+
+                // 2. One-click vocal compressor presets + Sidechain HPF toggle
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button(s.comp_preset_talk).clicked() {
+                        self.params.comp_threshold_db = -20.0;
+                        self.params.comp_ratio = 2.8;
+                        self.params.comp_makeup_db = 2.5;
+                        self.params.comp_attack_ms = 12.0;
+                        self.params.comp_release_ms = 120.0;
+                        self.params.comp_knee_db = 8.0;
+                        self.params.comp_mix = 1.0;
+                        self.params.comp_sc_hpf = true;
+                    }
+                    if ui.small_button(s.comp_preset_radio).clicked() {
+                        self.params.comp_threshold_db = -24.0;
+                        self.params.comp_ratio = 4.5;
+                        self.params.comp_makeup_db = 5.5;
+                        self.params.comp_attack_ms = 6.0;
+                        self.params.comp_release_ms = 90.0;
+                        self.params.comp_knee_db = 6.0;
+                        self.params.comp_mix = 1.0;
+                        self.params.comp_sc_hpf = true;
+                    }
+                    if ui.small_button(s.comp_preset_limit).clicked() {
+                        self.params.comp_threshold_db = -10.0;
+                        self.params.comp_ratio = 20.0;
+                        self.params.comp_makeup_db = 1.5;
+                        self.params.comp_attack_ms = 0.8;
+                        self.params.comp_release_ms = 65.0;
+                        self.params.comp_knee_db = 1.5;
+                        self.params.comp_mix = 1.0;
+                        self.params.comp_sc_hpf = false;
+                    }
+                    if ui.small_button(s.comp_preset_parallel).clicked() {
+                        self.params.comp_threshold_db = -30.0;
+                        self.params.comp_ratio = 8.0;
+                        self.params.comp_makeup_db = 9.0;
+                        self.params.comp_attack_ms = 3.0;
+                        self.params.comp_release_ms = 80.0;
+                        self.params.comp_knee_db = 4.0;
+                        self.params.comp_mix = 0.45;
+                        self.params.comp_sc_hpf = true;
+                    }
+                });
+                ui.checkbox(&mut self.params.comp_sc_hpf, s.chk_comp_sc_hpf);
+
+                ui.add_space(4.0);
                 let comp_col = egui::Color32::from_rgb(255, 195, 75);
+                let time_col = egui::Color32::from_rgb(105, 210, 240);
+                let mix_col = egui::Color32::from_rgb(130, 225, 155);
+
+                // Row 1: THRESH | RATIO | GAIN
                 ui.columns(3, |cols| {
                     let th_txt = format!("{:.1}dB", self.params.comp_threshold_db);
                     Self::draw_fl_knob(
@@ -5209,27 +5857,31 @@ impl AmbisonicApp {
                         "THRESH",
                         s.sld_comp_thresh,
                         &mut self.params.comp_threshold_db,
-                        -40.0,
+                        -48.0,
                         0.0,
                         -18.0,
                         false,
                         false,
-                        38.0,
+                        36.0,
                         comp_col,
                         th_txt,
                     );
-                    let rat_txt = format!("{:.1}:1", self.params.comp_ratio);
+                    let rat_txt = if self.params.comp_ratio >= 19.5 {
+                        "∞:1".to_string()
+                    } else {
+                        format!("{:.1}:1", self.params.comp_ratio)
+                    };
                     Self::draw_fl_knob(
                         &mut cols[1],
                         "RATIO",
                         s.sld_comp_ratio,
                         &mut self.params.comp_ratio,
                         1.0,
-                        12.0,
+                        20.0,
                         3.0,
+                        true,
                         false,
-                        false,
-                        38.0,
+                        36.0,
                         comp_col,
                         rat_txt,
                     );
@@ -5240,13 +5892,78 @@ impl AmbisonicApp {
                         s.sld_comp_makeup,
                         &mut self.params.comp_makeup_db,
                         0.0,
-                        18.0,
+                        24.0,
                         0.0,
                         false,
                         false,
-                        38.0,
+                        36.0,
                         comp_col,
                         mk_txt,
+                    );
+                });
+
+                ui.add_space(4.0);
+                // Row 2: ATK | REL | KNEE | MIX
+                ui.columns(4, |cols| {
+                    let atk_txt = format!("{:.1}ms", self.params.comp_attack_ms);
+                    Self::draw_fl_knob(
+                        &mut cols[0],
+                        "ATK",
+                        s.sld_comp_attack,
+                        &mut self.params.comp_attack_ms,
+                        0.5,
+                        80.0,
+                        8.0,
+                        true,
+                        false,
+                        32.0,
+                        time_col,
+                        atk_txt,
+                    );
+                    let rel_txt = format!("{:.0}ms", self.params.comp_release_ms);
+                    Self::draw_fl_knob(
+                        &mut cols[1],
+                        "REL",
+                        s.sld_comp_release,
+                        &mut self.params.comp_release_ms,
+                        20.0,
+                        600.0,
+                        100.0,
+                        true,
+                        false,
+                        32.0,
+                        time_col,
+                        rel_txt,
+                    );
+                    let kn_txt = format!("{:.1}dB", self.params.comp_knee_db);
+                    Self::draw_fl_knob(
+                        &mut cols[2],
+                        "KNEE",
+                        s.sld_comp_knee,
+                        &mut self.params.comp_knee_db,
+                        0.0,
+                        18.0,
+                        6.0,
+                        false,
+                        false,
+                        32.0,
+                        comp_col,
+                        kn_txt,
+                    );
+                    let mx_txt = format!("{:.0}%", self.params.comp_mix * 100.0);
+                    Self::draw_fl_knob(
+                        &mut cols[3],
+                        "MIX",
+                        s.sld_comp_mix,
+                        &mut self.params.comp_mix,
+                        0.0,
+                        1.0,
+                        1.0,
+                        false,
+                        false,
+                        32.0,
+                        mix_col,
+                        mx_txt,
                     );
                 });
             }
@@ -5730,10 +6447,12 @@ impl AmbisonicApp {
                 cols[1].add_space(6.0);
                 self.draw_fx_exciter_card(&mut cols[1]);
 
-                // Column 3: Time & Space
+                // Column 3: Time, Space & Final Brickwall Limiter
                 self.draw_fx_echo_card(&mut cols[2]);
                 cols[2].add_space(6.0);
                 self.draw_fx_reverb_card(&mut cols[2]);
+                cols[2].add_space(6.0);
+                self.draw_fx_limiter_card(&mut cols[2]);
             });
         } else if avail_w >= 560.0 {
             ui.columns(2, |cols| {
@@ -5748,7 +6467,7 @@ impl AmbisonicApp {
                 cols[0].add_space(6.0);
                 self.draw_fx_deesser_card(&mut cols[0]);
 
-                // Column 2: Pitch, Dynamics, Color & Space (Auto-Tune -> Voice Changer -> Comp -> Warmth & Air -> Echo -> Reeverb)
+                // Column 2: Pitch, Dynamics, Color, Space & Limiter
                 self.draw_fx_autotune_card(&mut cols[1]);
                 cols[1].add_space(6.0);
                 self.draw_fx_voice_changer_card(&mut cols[1]);
@@ -5760,6 +6479,8 @@ impl AmbisonicApp {
                 self.draw_fx_echo_card(&mut cols[1]);
                 cols[1].add_space(6.0);
                 self.draw_fx_reverb_card(&mut cols[1]);
+                cols[1].add_space(6.0);
+                self.draw_fx_limiter_card(&mut cols[1]);
             });
         } else {
             self.draw_fx_denoise_card(ui);
@@ -5783,7 +6504,131 @@ impl AmbisonicApp {
             self.draw_fx_echo_card(ui);
             ui.add_space(6.0);
             self.draw_fx_reverb_card(ui);
+            ui.add_space(6.0);
+            self.draw_fx_limiter_card(ui);
         }
+    }
+
+    fn draw_fx_limiter_card(&mut self, ui: &mut egui::Ui) {
+        let s = self.language.strings();
+        let dark = ui.visuals().dark_mode;
+        let gr_db = self.telemetry.limiter_gr_db.clamp(0.0, 36.0);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.params.limiter_enabled, s.chk_limiter);
+                if self.params.limiter_enabled {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        Self::draw_fx_collapse_btn(ui, &mut self.fx_collapsed[11]);
+                        if gr_db > 0.05 {
+                            ui.label(
+                                egui::RichText::new(format!("-{gr_db:.1}dB"))
+                                    .small()
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(255, 95, 95)),
+                            );
+                        }
+                    });
+                }
+            });
+            if self.params.limiter_enabled && !self.fx_collapsed[11] {
+                ui.add_space(4.0);
+
+                // Compact live Brickwall Gain Reduction bar (right-to-left red meter, 0..-18 dB)
+                let bar_w = ui.available_width().max(120.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(bar_w, 12.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(
+                    rect,
+                    3.0,
+                    if dark {
+                        egui::Color32::from_rgb(16, 19, 25)
+                    } else {
+                        egui::Color32::from_rgb(54, 61, 72)
+                    },
+                );
+                let frac = (gr_db / 18.0).clamp(0.0, 1.0);
+                if frac > 0.005 {
+                    let fill_w = rect.width() * frac;
+                    let fill_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.right() - fill_w, rect.top()),
+                        rect.right_bottom(),
+                    );
+                    painter.rect_filled(fill_rect, 3.0, egui::Color32::from_rgb(245, 78, 88));
+                }
+                painter.text(
+                    egui::pos2(rect.left() + 5.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "LIMIT GR",
+                    egui::FontId::monospace(8.5),
+                    egui::Color32::from_rgba_unmultiplied(210, 220, 235, 165),
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 5.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("-{gr_db:.1} dB"),
+                    egui::FontId::monospace(8.5),
+                    if gr_db > 0.1 {
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_gray(165)
+                    },
+                );
+
+                ui.add_space(5.0);
+                let lim_col = egui::Color32::from_rgb(248, 96, 106);
+                let rel_col = egui::Color32::from_rgb(115, 205, 240);
+                ui.columns(3, |cols| {
+                    let ceil_txt = format!("{:.1}dB", self.params.limiter_ceiling_db);
+                    Self::draw_fl_knob(
+                        &mut cols[0],
+                        "CEIL",
+                        s.sld_limiter_ceiling,
+                        &mut self.params.limiter_ceiling_db,
+                        -12.0,
+                        -0.1,
+                        -1.0,
+                        false,
+                        false,
+                        36.0,
+                        lim_col,
+                        ceil_txt,
+                    );
+                    let drv_txt = format!("+{:.1}dB", self.params.limiter_drive_db);
+                    Self::draw_fl_knob(
+                        &mut cols[1],
+                        "DRIVE",
+                        s.sld_limiter_drive,
+                        &mut self.params.limiter_drive_db,
+                        0.0,
+                        18.0,
+                        0.0,
+                        false,
+                        false,
+                        36.0,
+                        egui::Color32::from_rgb(255, 175, 75),
+                        drv_txt,
+                    );
+                    let rel_txt = format!("{:.0}ms", self.params.limiter_release_ms);
+                    Self::draw_fl_knob(
+                        &mut cols[2],
+                        "REL",
+                        s.sld_limiter_release,
+                        &mut self.params.limiter_release_ms,
+                        20.0,
+                        300.0,
+                        80.0,
+                        true,
+                        false,
+                        36.0,
+                        rel_col,
+                        rel_txt,
+                    );
+                });
+            }
+        });
     }
 
     fn draw_controls(&mut self, ui: &mut egui::Ui) {
@@ -6025,19 +6870,30 @@ impl eframe::App for AmbisonicApp {
         let dt = now.duration_since(self.last_frame_time).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame_time = now;
 
-        // Sync OSC UDP listener & apply any incoming remote control messages (works even in tray!)
+        // Sync OSC UDP listener & apply any incoming remote control messages as non-destructive offsets!
         self.osc.sync(self.osc_enabled, self.osc_port, Some(ctx.clone()));
-        for msg in self.osc.poll_messages() {
-            self.apply_osc_message(&msg);
+        if self.osc_enabled {
+            for msg in self.osc.poll_messages() {
+                let mut matched = self.apply_osc_message(&msg);
+                if self.apply_custom_osc_mappings(&msg) {
+                    matched = true;
+                }
+                self.osc.record_debug(&msg, matched);
+            }
+            self.effective_params = self.osc_offsets.apply_to(&self.params);
+        } else {
+            self.osc_offsets.reset();
+            self.effective_params = self.params.clone();
         }
 
-        // Publish latest DSP parameters atomically for the real-time audio thread.
-        self.shared_params.store(&self.params);
+        // Publish latest effective DSP parameters (Base + OSC Offset) atomically for the real-time audio thread.
+        self.shared_params.store(&self.effective_params);
         // Keep live per-app Process Loopback capture in sync with UI toggle & selected window.
-        self.audio.sync_app_capture(self.params.app_capture_enabled);
+        self.audio
+            .sync_app_capture(self.effective_params.app_capture_enabled);
         // Keep Local Music Deck MUL resampling ratio in sync & handle auto-advance.
-        let deck_mul = if self.params.deck_pitch_mode == DeckPitchMode::ResampleMul {
-            2.0_f32.powf(self.params.deck_pitch_semi.clamp(-12.0, 12.0) / 12.0)
+        let deck_mul = if self.effective_params.deck_pitch_mode == DeckPitchMode::ResampleMul {
+            2.0_f32.powf(self.effective_params.deck_pitch_semi.clamp(-12.0, 12.0) / 12.0)
         } else {
             1.0
         };
@@ -6860,7 +7716,7 @@ impl eframe::App for AmbisonicApp {
                             width_px,
                             height_px,
                             dark_mode: dark_3d,
-                            params: self.params.clone(),
+                            params: self.effective_params.clone(),
                             telemetry: self.telemetry,
                         },
                     );
@@ -6897,14 +7753,27 @@ impl eframe::App for AmbisonicApp {
                 self.show_settings = false;
             }
             let mut open = self.show_settings;
+            let screen_c = ctx.screen_rect().center();
+            let default_pos = egui::pos2((screen_c.x - 385.0).max(16.0), (screen_c.y - 260.0).max(28.0));
             egui::Window::new(s.win_audio_settings)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .default_width(380.0)
+                .movable(true)
+                .default_pos(default_pos)
+                .default_width(770.0)
                 .show(ctx, |ui| {
-                    self.draw_audio_routing_settings(ctx, ui);
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(355.0);
+                            self.draw_audio_routing_settings(ctx, ui);
+                        });
+                        ui.separator();
+                        ui.vertical(|ui| {
+                            ui.set_width(390.0);
+                            self.draw_osc_settings_column(ctx, ui);
+                        });
+                    });
                 });
             self.show_settings = open;
         }

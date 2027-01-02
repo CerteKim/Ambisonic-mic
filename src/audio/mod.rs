@@ -91,9 +91,157 @@ struct ActiveStreams {
     _deck_output: Option<Stream>,
 }
 
+/// Configurable internal ring-buffer headroom for trading latency vs. high-load underrun immunity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum AudioBufferMode {
+    /// ~16 ms target cushion (snappiest monitoring when CPU load is light).
+    LowLatency = 0,
+    /// ~28 ms target cushion (recommended default for streaming & everyday use).
+    #[default]
+    Balanced = 1,
+    /// ~45 ms target cushion (rock-solid anti-pop headroom during heavy gaming / OBS encoding).
+    HighLoad = 2,
+}
+
+impl AudioBufferMode {
+    pub const ALL: [AudioBufferMode; 3] = [
+        AudioBufferMode::LowLatency,
+        AudioBufferMode::Balanced,
+        AudioBufferMode::HighLoad,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            AudioBufferMode::LowLatency => "low",
+            AudioBufferMode::Balanced => "balanced",
+            AudioBufferMode::HighLoad => "high_load",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" | "low_latency" => AudioBufferMode::LowLatency,
+            "high" | "high_load" => AudioBufferMode::HighLoad,
+            _ => AudioBufferMode::Balanced,
+        }
+    }
+
+    pub fn target_ms(self) -> usize {
+        match self {
+            AudioBufferMode::LowLatency => 16,
+            AudioBufferMode::Balanced => 28,
+            AudioBufferMode::HighLoad => 45,
+        }
+    }
+
+    pub fn high_water_ms(self) -> usize {
+        match self {
+            AudioBufferMode::LowLatency => 75,
+            AudioBufferMode::Balanced => 115,
+            AudioBufferMode::HighLoad => 165,
+        }
+    }
+
+    pub fn target_frames(self, sr_hz: u32) -> usize {
+        ((sr_hz as usize) * self.target_ms() / 1000).clamp(192, 16_384)
+    }
+
+    pub fn high_water_frames(self, sr_hz: u32) -> usize {
+        ((sr_hz as usize) * self.high_water_ms() / 1000).clamp(1024, 32_768)
+    }
+
+    pub fn ring_capacity(self, sr_hz: u32) -> usize {
+        let needed = ((sr_hz as usize) * (self.high_water_ms() + 40) / 1000).max(4096);
+        needed.next_power_of_two().clamp(4096, 65_536)
+    }
+}
+
+/// Promote the current OS audio callback thread to Windows MMCSS "Pro Audio" real-time priority
+/// (once per thread, zero allocations on subsequent callbacks). Prevents OS scheduler preemptions
+/// and buffer underrun pops when CPU load spikes during gaming, OBS encoding, or compiling.
+#[inline]
+fn ensure_realtime_audio_thread() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::cell::Cell;
+        thread_local! {
+            static PROMOTED: Cell<bool> = const { Cell::new(false) };
+        }
+        PROMOTED.with(|flag| {
+            if flag.get() {
+                return;
+            }
+            flag.set(true);
+            promote_win32_pro_audio();
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn promote_win32_pro_audio() {
+    use std::ffi::c_void;
+
+    type HModule = *mut c_void;
+    type Handle = *mut c_void;
+    type AvSetMmThreadCharacteristicsWFn =
+        unsafe extern "system" fn(*const u16, *mut u32) -> Handle;
+    type AvSetMmThreadPriorityFn = unsafe extern "system" fn(Handle, i32) -> i32;
+
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    const AVRT_PRIORITY_CRITICAL: i32 = 2;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const i8) -> HModule;
+        fn GetProcAddress(module: HModule, name: *const i8) -> *const c_void;
+        fn GetCurrentThread() -> Handle;
+        fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
+    }
+
+    // SAFETY: Standard Win32 MMCSS + thread priority calls on the current audio thread.
+    unsafe {
+        let mut mmcss_ok = false;
+        let avrt = LoadLibraryA(c"avrt.dll".as_ptr());
+        if !avrt.is_null() {
+            let p_set = GetProcAddress(avrt, c"AvSetMmThreadCharacteristicsW".as_ptr());
+            if !p_set.is_null() {
+                let set_fn: AvSetMmThreadCharacteristicsWFn = std::mem::transmute(p_set);
+                // UTF-16 "Pro Audio\0"
+                let task_name: [u16; 10] = [
+                    b'P' as u16,
+                    b'r' as u16,
+                    b'o' as u16,
+                    b' ' as u16,
+                    b'A' as u16,
+                    b'u' as u16,
+                    b'd' as u16,
+                    b'i' as u16,
+                    b'o' as u16,
+                    0,
+                ];
+                let mut task_idx: u32 = 0;
+                let h = set_fn(task_name.as_ptr(), &mut task_idx);
+                if !h.is_null() {
+                    mmcss_ok = true;
+                    let p_prio = GetProcAddress(avrt, c"AvSetMmThreadPriority".as_ptr());
+                    if !p_prio.is_null() {
+                        let prio_fn: AvSetMmThreadPriorityFn = std::mem::transmute(p_prio);
+                        let _ = prio_fn(h, AVRT_PRIORITY_CRITICAL);
+                    }
+                }
+            }
+        }
+        if !mmcss_ok {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+    }
+}
+
 /// Manages host device enumeration and the real-time 4ch A-format -> 2ch Stereo (+ optional Monitor) bridge.
 pub struct AudioEngine {
     pub backend: AudioBackend,
+    pub buffer_mode: AudioBufferMode,
     pub input_devices: Vec<AudioDeviceInfo>,
     pub output_devices: Vec<AudioDeviceInfo>,
     pub selected_input: Option<usize>,
@@ -123,6 +271,7 @@ impl AudioEngine {
         let now = Instant::now();
         let mut engine = Self {
             backend,
+            buffer_mode: AudioBufferMode::default(),
             input_devices: Vec::new(),
             output_devices: Vec::new(),
             selected_input: None,
@@ -484,10 +633,11 @@ impl AudioEngine {
         let sr_hz = in_cfg.sample_rate.0;
         let out_sr_hz = out_cfg.sample_rate.0;
         self.active_sample_rate = out_sr_hz;
+        let buf_mode = self.buffer_mode;
 
-        let (mut producer, consumer) = RingBuffer::<[f32; 2]>::new(4096);
-        // Pre-prime main output buffer with ~16 ms of silence so startup never hits underruns.
-        let main_target_fill = ((out_sr_hz as usize) * 16 / 1000).clamp(192, 1536);
+        let (mut producer, consumer) = RingBuffer::<[f32; 2]>::new(buf_mode.ring_capacity(out_sr_hz));
+        // Pre-prime main output buffer so startup never hits underruns.
+        let main_target_fill = buf_mode.target_frames(out_sr_hz);
         for _ in 0..main_target_fill {
             let _ = producer.push([0.0, 0.0]);
         }
@@ -509,8 +659,12 @@ impl AudioEngine {
                         match pick_output_config(&in_dev, target_sr) {
                             Ok((mon_cfg, mon_fmt)) => {
                                 let mon_sr = mon_cfg.sample_rate.0;
-                                let (mut mp, mc) = RingBuffer::<[f32; 2]>::new(4096);
-                                let mon_prime = ((mon_sr as usize) * 12 / 1000).clamp(128, 1200);
+                                let (mut mp, mc) =
+                                    RingBuffer::<[f32; 2]>::new(buf_mode.ring_capacity(mon_sr));
+                                let mon_prime = ((mon_sr as usize)
+                                    * (buf_mode.target_ms().saturating_sub(4).max(12))
+                                    / 1000)
+                                    .clamp(128, 12_000);
                                 for _ in 0..mon_prime {
                                     let _ = mp.push([0.0, 0.0]);
                                 }
@@ -522,6 +676,7 @@ impl AudioEngine {
                                     Arc::clone(&params),
                                     Arc::clone(&telemetry),
                                     mon_sr,
+                                    buf_mode,
                                 ) {
                                     Ok(ms) => (
                                         Some(mp),
@@ -543,9 +698,9 @@ impl AudioEngine {
                             match pick_output_config(&mon_dev, target_sr) {
                                 Ok((mon_cfg, mon_fmt)) => {
                                     let mon_sr = mon_cfg.sample_rate.0;
-                                    let (mut mp, mc) = RingBuffer::<[f32; 2]>::new(4096);
-                                    let mon_prime =
-                                        ((mon_sr as usize) * 16 / 1000).clamp(192, 1536);
+                                    let (mut mp, mc) =
+                                        RingBuffer::<[f32; 2]>::new(buf_mode.ring_capacity(mon_sr));
+                                    let mon_prime = buf_mode.target_frames(mon_sr);
                                     for _ in 0..mon_prime {
                                         let _ = mp.push([0.0, 0.0]);
                                     }
@@ -557,6 +712,7 @@ impl AudioEngine {
                                         Arc::clone(&params),
                                         Arc::clone(&telemetry),
                                         mon_sr,
+                                        buf_mode,
                                     ) {
                                         Ok(ms) => {
                                             (Some(mp), mon_sr, false, Some(ms), Some(mon_name))
@@ -598,8 +754,9 @@ impl AudioEngine {
                             match pick_output_config(&deck_dev, target_sr) {
                                 Ok((d_cfg, d_fmt)) => {
                                     let d_sr = d_cfg.sample_rate.0;
-                                    let (mut dp, dc) = RingBuffer::<[f32; 2]>::new(4096);
-                                    let d_prime = ((d_sr as usize) * 16 / 1000).clamp(192, 1536);
+                                    let (mut dp, dc) =
+                                        RingBuffer::<[f32; 2]>::new(buf_mode.ring_capacity(d_sr));
+                                    let d_prime = buf_mode.target_frames(d_sr);
                                     for _ in 0..d_prime {
                                         let _ = dp.push([0.0, 0.0]);
                                     }
@@ -610,6 +767,7 @@ impl AudioEngine {
                                         dc,
                                         Arc::clone(&params),
                                         d_sr,
+                                        buf_mode,
                                     ) {
                                         Ok(ds) => (Some(dp), d_sr, Some(ds)),
                                         Err(_) => (None, sr_hz, None),
@@ -641,6 +799,7 @@ impl AudioEngine {
             mon_same_clock,
             deck_out_producer,
             deck_out_sr_hz,
+            buf_mode,
             app_consumer,
             deck_consumer,
             deck_flush_epoch,
@@ -655,6 +814,7 @@ impl AudioEngine {
             consumer,
             telemetry,
             out_sr_hz,
+            buf_mode,
         )?;
 
         input_stream
@@ -891,14 +1051,14 @@ struct StereoResampler {
 }
 
 impl StereoResampler {
-    fn new(in_sr: u32, out_sr: u32, same_clock: bool) -> Self {
+    fn new(in_sr: u32, out_sr: u32, same_clock: bool, buf_mode: AudioBufferMode) -> Self {
         let passthrough = same_clock && in_sr == out_sr;
         let base_ratio = if in_sr == 0 || out_sr == 0 {
             1.0
         } else {
             in_sr as f64 / out_sr as f64
         };
-        let target_fill = ((out_sr as usize) * 16 / 1000).clamp(192, 1536) as f64;
+        let target_fill = buf_mode.target_frames(out_sr) as f64;
         Self {
             passthrough,
             base_ratio,
@@ -1110,6 +1270,7 @@ fn build_input_stream(
     mon_same_clock: bool,
     deck_out_producer: Option<Producer<[f32; 2]>>,
     deck_out_sr_hz: u32,
+    buf_mode: AudioBufferMode,
     app_consumer: Consumer<[f32; 2]>,
     deck_consumer: Consumer<[f32; 2]>,
     deck_flush_epoch: Arc<std::sync::atomic::AtomicU32>,
@@ -1127,6 +1288,7 @@ fn build_input_stream(
             mon_same_clock,
             deck_out_producer,
             deck_out_sr_hz,
+            buf_mode,
             app_consumer,
             deck_consumer,
             deck_flush_epoch,
@@ -1143,6 +1305,7 @@ fn build_input_stream(
             mon_same_clock,
             deck_out_producer,
             deck_out_sr_hz,
+            buf_mode,
             app_consumer,
             deck_consumer,
             deck_flush_epoch,
@@ -1159,6 +1322,7 @@ fn build_input_stream(
             mon_same_clock,
             deck_out_producer,
             deck_out_sr_hz,
+            buf_mode,
             app_consumer,
             deck_consumer,
             deck_flush_epoch,
@@ -1175,6 +1339,7 @@ fn build_input_stream(
             mon_same_clock,
             deck_out_producer,
             deck_out_sr_hz,
+            buf_mode,
             app_consumer,
             deck_consumer,
             deck_flush_epoch,
@@ -1191,6 +1356,7 @@ fn build_input_stream(
             mon_same_clock,
             deck_out_producer,
             deck_out_sr_hz,
+            buf_mode,
             app_consumer,
             deck_consumer,
             deck_flush_epoch,
@@ -1212,6 +1378,7 @@ fn build_input_stream_typed<T>(
     mon_same_clock: bool,
     mut deck_out_producer: Option<Producer<[f32; 2]>>,
     deck_out_sr_hz: u32,
+    buf_mode: AudioBufferMode,
     mut app_consumer: Consumer<[f32; 2]>,
     mut deck_consumer: Consumer<[f32; 2]>,
     deck_flush_epoch: Arc<std::sync::atomic::AtomicU32>,
@@ -1228,9 +1395,9 @@ where
     let mut rta = crate::dsp::spectrum::SpectrumAnalyzer::new(in_sr_hz as f32);
     let mut mic_rta = crate::dsp::spectrum::SpectrumAnalyzer::new(in_sr_hz as f32);
     // Main output (VB-CABLE) always has an independent virtual clock -> enable drift correction.
-    let mut main_resampler = StereoResampler::new(in_sr_hz, out_sr_hz, false);
-    let mut mon_resampler = StereoResampler::new(in_sr_hz, mon_sr_hz, mon_same_clock);
-    let mut deck_out_resampler = StereoResampler::new(in_sr_hz, deck_out_sr_hz, false);
+    let mut main_resampler = StereoResampler::new(in_sr_hz, out_sr_hz, false, buf_mode);
+    let mut mon_resampler = StereoResampler::new(in_sr_hz, mon_sr_hz, mon_same_clock, buf_mode);
+    let mut deck_out_resampler = StereoResampler::new(in_sr_hz, deck_out_sr_hz, false, buf_mode);
     let mut app_resampler = AppPullResampler::new(in_sr_hz);
     let mut app_pitch = crate::dsp::ducking::StereoPitchShifter::new(in_sr_hz as f32);
     let mut app_vocal_remover = crate::dsp::vocal_remover::StereoVocalRemover::new(in_sr_hz as f32);
@@ -1249,6 +1416,7 @@ where
     let mut mon_mic_sm = 0.0_f32;
     let mut mon_app_sm = 0.0_f32;
     let mut mon_deck_sm = 0.0_f32;
+    let mut deck_main_sm = 1.0_f32;
     let mut deck_ded_sm = 0.0_f32;
 
     let err_telemetry = Arc::clone(&telemetry);
@@ -1257,6 +1425,7 @@ where
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
                 // Real-time audio callback: zero allocations, zero locks, no panics.
+                ensure_realtime_audio_thread();
                 telemetry.tick_input();
                 if channels == 0 {
                     return;
@@ -1303,6 +1472,7 @@ where
                 } else {
                     0.0
                 };
+                let target_deck_main = if p.deck_route_to_main { 1.0 } else { 0.0 };
                 let target_deck_ded = if p.deck_route_to_monitor { 1.0 } else { 0.0 };
                 if !mix_sm_init {
                     app_gain_sm = target_app_gain;
@@ -1310,6 +1480,7 @@ where
                     mon_mic_sm = target_mon_mic;
                     mon_app_sm = target_mon_app;
                     mon_deck_sm = target_mon_deck;
+                    deck_main_sm = target_deck_main;
                     deck_ded_sm = target_deck_ded;
                     mix_sm_init = true;
                 }
@@ -1327,6 +1498,7 @@ where
                     mon_mic_sm += (target_mon_mic - mon_mic_sm) * mix_alpha;
                     mon_app_sm += (target_mon_app - mon_app_sm) * mix_alpha;
                     mon_deck_sm += (target_mon_deck - mon_deck_sm) * mix_alpha;
+                    deck_main_sm += (target_deck_main - deck_main_sm) * mix_alpha;
                     deck_ded_sm += (target_deck_ded - deck_ded_sm) * mix_alpha;
 
                     let mut a = [0.0_f32; 4];
@@ -1392,8 +1564,12 @@ where
                     };
 
                     let main_stereo = [
-                        soft_limit(mic_stereo[0] + app_contrib[0] + deck_contrib[0]),
-                        soft_limit(mic_stereo[1] + app_contrib[1] + deck_contrib[1]),
+                        soft_limit(
+                            mic_stereo[0] + app_contrib[0] + deck_contrib[0] * deck_main_sm,
+                        ),
+                        soft_limit(
+                            mic_stereo[1] + app_contrib[1] + deck_contrib[1] * deck_main_sm,
+                        ),
                     ];
 
                     // 4. Three independent smoothed monitor feeds (zero toggle pops):
@@ -1440,6 +1616,9 @@ where
                 telemetry.publish_input_block(in_peaks, out_peaks, doa_dir, doa_strength);
                 telemetry.set_denoise_status(dsp.denoise_status());
                 telemetry.set_autotune_note(dsp.autotune_note_packed());
+                let (c_in, c_gr) = dsp.comp_meter();
+                telemetry.set_comp_meter(c_in, c_gr);
+                telemetry.set_limiter_gr(dsp.limiter_gr_db());
                 if let Some(bands) = rta.take_latest() {
                     telemetry.publish_spectrum(bands);
                 }
@@ -1462,23 +1641,49 @@ fn build_output_stream(
     consumer: Consumer<[f32; 2]>,
     telemetry: Arc<AtomicTelemetry>,
     sample_rate_hz: u32,
+    buf_mode: AudioBufferMode,
 ) -> Result<Stream, String> {
     match format {
-        SampleFormat::F32 => {
-            build_output_stream_typed::<f32>(device, config, consumer, telemetry, sample_rate_hz)
-        }
-        SampleFormat::I32 => {
-            build_output_stream_typed::<i32>(device, config, consumer, telemetry, sample_rate_hz)
-        }
-        SampleFormat::F64 => {
-            build_output_stream_typed::<f64>(device, config, consumer, telemetry, sample_rate_hz)
-        }
-        SampleFormat::I16 => {
-            build_output_stream_typed::<i16>(device, config, consumer, telemetry, sample_rate_hz)
-        }
-        SampleFormat::U16 => {
-            build_output_stream_typed::<u16>(device, config, consumer, telemetry, sample_rate_hz)
-        }
+        SampleFormat::F32 => build_output_stream_typed::<f32>(
+            device,
+            config,
+            consumer,
+            telemetry,
+            sample_rate_hz,
+            buf_mode,
+        ),
+        SampleFormat::I32 => build_output_stream_typed::<i32>(
+            device,
+            config,
+            consumer,
+            telemetry,
+            sample_rate_hz,
+            buf_mode,
+        ),
+        SampleFormat::F64 => build_output_stream_typed::<f64>(
+            device,
+            config,
+            consumer,
+            telemetry,
+            sample_rate_hz,
+            buf_mode,
+        ),
+        SampleFormat::I16 => build_output_stream_typed::<i16>(
+            device,
+            config,
+            consumer,
+            telemetry,
+            sample_rate_hz,
+            buf_mode,
+        ),
+        SampleFormat::U16 => build_output_stream_typed::<u16>(
+            device,
+            config,
+            consumer,
+            telemetry,
+            sample_rate_hz,
+            buf_mode,
+        ),
         other => Err(format!("Unsupported output sample format: {other:?}")),
     }
 }
@@ -1489,14 +1694,14 @@ fn build_output_stream_typed<T>(
     mut consumer: Consumer<[f32; 2]>,
     telemetry: Arc<AtomicTelemetry>,
     sample_rate_hz: u32,
+    buf_mode: AudioBufferMode,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    // Emergency ceiling only (adaptive resampler keeps fill smoothly around ~16 ms).
-    let high_water = ((sample_rate_hz as usize) * 75 / 1000).clamp(1024, 3800);
-    let target_fill = ((sample_rate_hz as usize) * 16 / 1000).clamp(192, high_water / 2);
+    let high_water = buf_mode.high_water_frames(sample_rate_hz);
+    let target_fill = buf_mode.target_frames(sample_rate_hz).min(high_water / 2);
     let mut last_frame = [0.0_f32; 2];
 
     let err_telemetry = Arc::clone(&telemetry);
@@ -1504,6 +1709,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                ensure_realtime_audio_thread();
                 telemetry.tick_output();
                 if channels == 0 {
                     return;
@@ -1555,6 +1761,7 @@ where
         .map_err(|e| format!("Failed to build output stream: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_monitor_stream(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -1563,6 +1770,7 @@ fn build_monitor_stream(
     params: Arc<AtomicDspParams>,
     telemetry: Arc<AtomicTelemetry>,
     sample_rate_hz: u32,
+    buf_mode: AudioBufferMode,
 ) -> Result<Stream, String> {
     match format {
         SampleFormat::F32 => build_monitor_stream_typed::<f32>(
@@ -1572,6 +1780,7 @@ fn build_monitor_stream(
             params,
             telemetry,
             sample_rate_hz,
+            buf_mode,
         ),
         SampleFormat::I32 => build_monitor_stream_typed::<i32>(
             device,
@@ -1580,6 +1789,7 @@ fn build_monitor_stream(
             params,
             telemetry,
             sample_rate_hz,
+            buf_mode,
         ),
         SampleFormat::F64 => build_monitor_stream_typed::<f64>(
             device,
@@ -1588,6 +1798,7 @@ fn build_monitor_stream(
             params,
             telemetry,
             sample_rate_hz,
+            buf_mode,
         ),
         SampleFormat::I16 => build_monitor_stream_typed::<i16>(
             device,
@@ -1596,6 +1807,7 @@ fn build_monitor_stream(
             params,
             telemetry,
             sample_rate_hz,
+            buf_mode,
         ),
         SampleFormat::U16 => build_monitor_stream_typed::<u16>(
             device,
@@ -1604,11 +1816,13 @@ fn build_monitor_stream(
             params,
             telemetry,
             sample_rate_hz,
+            buf_mode,
         ),
         other => Err(format!("Unsupported monitor sample format: {other:?}")),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_monitor_stream_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -1616,14 +1830,14 @@ fn build_monitor_stream_typed<T>(
     params: Arc<AtomicDspParams>,
     telemetry: Arc<AtomicTelemetry>,
     sample_rate_hz: u32,
+    buf_mode: AudioBufferMode,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    // Emergency ceiling only (adaptive resampler keeps fill smoothly around ~16 ms).
-    let high_water = ((sample_rate_hz as usize) * 75 / 1000).clamp(1024, 3800);
-    let target_fill = ((sample_rate_hz as usize) * 16 / 1000).clamp(192, high_water / 2);
+    let high_water = buf_mode.high_water_frames(sample_rate_hz);
+    let target_fill = buf_mode.target_frames(sample_rate_hz).min(high_water / 2);
     let mut last_frame = [0.0_f32; 2];
     let mon_alpha = crate::dsp::smooth_coeff(0.010, sample_rate_hz as f32);
     let mut mon_gain_sm = 0.0_f32;
@@ -1633,6 +1847,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                ensure_realtime_audio_thread();
                 if channels == 0 {
                     return;
                 }
@@ -1699,23 +1914,49 @@ fn build_deck_output_stream(
     consumer: Consumer<[f32; 2]>,
     params: Arc<AtomicDspParams>,
     sample_rate_hz: u32,
+    buf_mode: AudioBufferMode,
 ) -> Result<Stream, String> {
     match format {
-        SampleFormat::F32 => {
-            build_deck_output_stream_typed::<f32>(device, config, consumer, params, sample_rate_hz)
-        }
-        SampleFormat::I32 => {
-            build_deck_output_stream_typed::<i32>(device, config, consumer, params, sample_rate_hz)
-        }
-        SampleFormat::F64 => {
-            build_deck_output_stream_typed::<f64>(device, config, consumer, params, sample_rate_hz)
-        }
-        SampleFormat::I16 => {
-            build_deck_output_stream_typed::<i16>(device, config, consumer, params, sample_rate_hz)
-        }
-        SampleFormat::U16 => {
-            build_deck_output_stream_typed::<u16>(device, config, consumer, params, sample_rate_hz)
-        }
+        SampleFormat::F32 => build_deck_output_stream_typed::<f32>(
+            device,
+            config,
+            consumer,
+            params,
+            sample_rate_hz,
+            buf_mode,
+        ),
+        SampleFormat::I32 => build_deck_output_stream_typed::<i32>(
+            device,
+            config,
+            consumer,
+            params,
+            sample_rate_hz,
+            buf_mode,
+        ),
+        SampleFormat::F64 => build_deck_output_stream_typed::<f64>(
+            device,
+            config,
+            consumer,
+            params,
+            sample_rate_hz,
+            buf_mode,
+        ),
+        SampleFormat::I16 => build_deck_output_stream_typed::<i16>(
+            device,
+            config,
+            consumer,
+            params,
+            sample_rate_hz,
+            buf_mode,
+        ),
+        SampleFormat::U16 => build_deck_output_stream_typed::<u16>(
+            device,
+            config,
+            consumer,
+            params,
+            sample_rate_hz,
+            buf_mode,
+        ),
         other => Err(format!("Unsupported deck output sample format: {other:?}")),
     }
 }
@@ -1726,19 +1967,21 @@ fn build_deck_output_stream_typed<T>(
     mut consumer: Consumer<[f32; 2]>,
     params: Arc<AtomicDspParams>,
     sample_rate_hz: u32,
+    buf_mode: AudioBufferMode,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let high_water = ((sample_rate_hz as usize) * 75 / 1000).clamp(1024, 3800);
-    let target_fill = ((sample_rate_hz as usize) * 16 / 1000).clamp(192, high_water / 2);
+    let high_water = buf_mode.high_water_frames(sample_rate_hz);
+    let target_fill = buf_mode.target_frames(sample_rate_hz).min(high_water / 2);
     let mut last_frame = [0.0_f32; 2];
 
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                ensure_realtime_audio_thread();
                 if channels == 0 {
                     return;
                 }
@@ -1787,7 +2030,7 @@ mod tests {
     #[test]
     fn adaptive_resampler_absorbs_clock_drift_both_directions() {
         // Simulate 96 kHz input -> 48 kHz output
-        let mut r = StereoResampler::new(96_000, 48_000, false);
+        let mut r = StereoResampler::new(96_000, 48_000, false, AudioBufferMode::LowLatency);
 
         // When buffer is too low (approaching underrun), ratio decreases -> emits MORE samples
         for _ in 0..50 {
@@ -1803,7 +2046,7 @@ mod tests {
         );
 
         // When buffer is too full (approaching overrun), ratio increases -> emits FEWER samples
-        let mut r2 = StereoResampler::new(96_000, 48_000, false);
+        let mut r2 = StereoResampler::new(96_000, 48_000, false, AudioBufferMode::LowLatency);
         for _ in 0..50 {
             r2.update_drift(2000);
         }

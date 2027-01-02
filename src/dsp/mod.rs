@@ -526,6 +526,16 @@ impl DspProcessor {
         self.fx.autotune_note_packed()
     }
 
+    #[inline]
+    pub fn comp_meter(&self) -> (f32, f32) {
+        self.fx.comp_meter()
+    }
+
+    #[inline]
+    pub fn limiter_gr_db(&self) -> f32 {
+        self.fx.limiter_gr_db()
+    }
+
     /// Snapshot current smoothed DOA telemetry with a noise-floor gate to prevent jitter in silence.
     pub fn doa_telemetry(&self) -> (Vec3, f32) {
         // Gate out low-level room noise (~ -42 dBFS RMS) so DOA stays calm when nobody is speaking.

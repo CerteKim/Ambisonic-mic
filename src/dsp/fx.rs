@@ -79,25 +79,30 @@ impl StereoNoiseGate {
     }
 }
 
-/// Direct Form II Transposed biquad filter with click-free coefficient smoothing (zero allocations).
-/// Because the 2nd-order Schur-Cohn stability region in (a1, a2) is convex, exponential
-/// interpolation between any two stable biquad coefficient sets is guaranteed stable.
+/// Direct Form I biquad filter in `f64` precision with click-free coefficient smoothing
+/// and self-healing `NaN`/denormal protection (zero allocations).
+///
+/// Using Direct Form I + `f64` eliminates both the `1/w0^2` state blow-up of Direct Form II
+/// Transposed during live coefficient modulation and `f32` pole-quantization instability at
+/// low cutoff frequencies under 96 kHz / 192 kHz sample rates.
 #[derive(Clone, Copy)]
 struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    t_b0: f32,
-    t_b1: f32,
-    t_b2: f32,
-    t_a1: f32,
-    t_a2: f32,
-    smooth_alpha: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    t_b0: f64,
+    t_b1: f64,
+    t_b2: f64,
+    t_a1: f64,
+    t_a2: f64,
+    smooth_alpha: f64,
     initialized: bool,
-    z1: [f32; 2],
-    z2: [f32; 2],
+    x1: [f64; 2],
+    x2: [f64; 2],
+    y1: [f64; 2],
+    y2: [f64; 2],
 }
 
 impl Default for Biquad {
@@ -110,7 +115,7 @@ impl Biquad {
     fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(8_000.0);
         // ~8 ms coefficient smoothing removes EQ / filter zipper noise without sluggishness
-        let smooth_alpha = crate::dsp::smooth_coeff(0.008, sr);
+        let smooth_alpha = crate::dsp::smooth_coeff(0.008, sr) as f64;
         Self {
             b0: 1.0,
             b1: 0.0,
@@ -124,19 +129,19 @@ impl Biquad {
             t_a2: 0.0,
             smooth_alpha,
             initialized: false,
-            z1: [0.0; 2],
-            z2: [0.0; 2],
+            x1: [0.0; 2],
+            x2: [0.0; 2],
+            y1: [0.0; 2],
+            y2: [0.0; 2],
         }
     }
+
     fn set_low_shelf(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 {
-            self.set_bypass();
-            return;
-        }
-        let a = 10.0_f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * (freq.clamp(20.0, sr * 0.45) / sr);
+        let sr = sr.max(8_000.0) as f64;
+        let a = 10.0_f64.powf(gain_db as f64 / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * ((freq as f64).clamp(20.0, sr * 0.45) / sr);
         let (sin_w, cos_w) = w0.sin_cos();
-        let alpha = sin_w / (2.0 * q.clamp(0.35, 2.5));
+        let alpha = sin_w / (2.0 * (q as f64).clamp(0.35, 2.5));
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha);
@@ -149,14 +154,11 @@ impl Biquad {
     }
 
     fn set_peaking(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 {
-            self.set_bypass();
-            return;
-        }
-        let a = 10.0_f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * (freq.clamp(20.0, sr * 0.45) / sr);
+        let sr = sr.max(8_000.0) as f64;
+        let a = 10.0_f64.powf(gain_db as f64 / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * ((freq as f64).clamp(20.0, sr * 0.45) / sr);
         let (sin_w, cos_w) = w0.sin_cos();
-        let alpha = sin_w / (2.0 * q.max(0.2));
+        let alpha = sin_w / (2.0 * (q as f64).max(0.2));
 
         let b0 = 1.0 + alpha * a;
         let b1 = -2.0 * cos_w;
@@ -168,14 +170,11 @@ impl Biquad {
     }
 
     fn set_high_shelf(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 {
-            self.set_bypass();
-            return;
-        }
-        let a = 10.0_f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * (freq.clamp(20.0, sr * 0.45) / sr);
+        let sr = sr.max(8_000.0) as f64;
+        let a = 10.0_f64.powf(gain_db as f64 / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * ((freq as f64).clamp(20.0, sr * 0.45) / sr);
         let (sin_w, cos_w) = w0.sin_cos();
-        let alpha = sin_w / (2.0 * q.clamp(0.35, 2.5));
+        let alpha = sin_w / (2.0 * (q as f64).clamp(0.35, 2.5));
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha);
@@ -189,9 +188,10 @@ impl Biquad {
 
     /// Constant 0 dB peak gain band-pass filter (for surgical split-band de-essing).
     fn set_bandpass(&mut self, sr: f32, freq: f32, q: f32) {
-        let w0 = 2.0 * PI * (freq.clamp(100.0, sr * 0.45) / sr);
+        let sr = sr.max(8_000.0) as f64;
+        let w0 = 2.0 * std::f64::consts::PI * ((freq as f64).clamp(100.0, sr * 0.45) / sr);
         let (sin_w, cos_w) = w0.sin_cos();
-        let alpha = sin_w / (2.0 * q.max(0.3));
+        let alpha = sin_w / (2.0 * (q as f64).max(0.3));
         let b0 = alpha;
         let b1 = 0.0;
         let b2 = -alpha;
@@ -207,9 +207,10 @@ impl Biquad {
             self.set_bypass();
             return;
         }
-        let w0 = 2.0 * PI * (freq.clamp(20.0, sr * 0.45) / sr);
+        let sr = sr.max(8_000.0) as f64;
+        let w0 = 2.0 * std::f64::consts::PI * ((freq as f64).clamp(20.0, sr * 0.45) / sr);
         let (sin_w, cos_w) = w0.sin_cos();
-        let alpha = sin_w * std::f32::consts::FRAC_1_SQRT_2;
+        let alpha = sin_w * std::f64::consts::FRAC_1_SQRT_2;
         let b0 = (1.0 + cos_w) * 0.5;
         let b1 = -(1.0 + cos_w);
         let b2 = (1.0 + cos_w) * 0.5;
@@ -225,9 +226,10 @@ impl Biquad {
             self.set_bypass();
             return;
         }
-        let w0 = 2.0 * PI * (freq.clamp(200.0, sr * 0.45) / sr);
+        let sr = sr.max(8_000.0) as f64;
+        let w0 = 2.0 * std::f64::consts::PI * ((freq as f64).clamp(200.0, sr * 0.45) / sr);
         let (sin_w, cos_w) = w0.sin_cos();
-        let alpha = sin_w * std::f32::consts::FRAC_1_SQRT_2;
+        let alpha = sin_w * std::f64::consts::FRAC_1_SQRT_2;
         let b0 = (1.0 - cos_w) * 0.5;
         let b1 = 1.0 - cos_w;
         let b2 = (1.0 - cos_w) * 0.5;
@@ -241,19 +243,30 @@ impl Biquad {
         self.set_coeffs(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     }
 
-    fn set_coeffs(&mut self, b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) {
+    fn set_coeffs(&mut self, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) {
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            return;
+        }
         let inv_a0 = 1.0 / a0;
-        self.t_b0 = b0 * inv_a0;
-        self.t_b1 = b1 * inv_a0;
-        self.t_b2 = b2 * inv_a0;
-        self.t_a1 = a1 * inv_a0;
-        self.t_a2 = a2 * inv_a0;
+        let nb0 = b0 * inv_a0;
+        let nb1 = b1 * inv_a0;
+        let nb2 = b2 * inv_a0;
+        let na1 = a1 * inv_a0;
+        let na2 = a2 * inv_a0;
+        if !(nb0.is_finite() && nb1.is_finite() && nb2.is_finite() && na1.is_finite() && na2.is_finite()) {
+            return;
+        }
+        self.t_b0 = nb0;
+        self.t_b1 = nb1;
+        self.t_b2 = nb2;
+        self.t_a1 = na1;
+        self.t_a2 = na2;
         if !self.initialized {
-            self.b0 = self.t_b0;
-            self.b1 = self.t_b1;
-            self.b2 = self.t_b2;
-            self.a1 = self.t_a1;
-            self.a2 = self.t_a2;
+            self.b0 = nb0;
+            self.b1 = nb1;
+            self.b2 = nb2;
+            self.a1 = na1;
+            self.a2 = na2;
             self.initialized = true;
         }
     }
@@ -269,18 +282,40 @@ impl Biquad {
 
         let mut out = [0.0_f32; 2];
         for ch in 0..2 {
-            let x = input[ch];
-            let y = self.b0 * x + self.z1[ch];
-            self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
-            self.z2[ch] = self.b2 * x - self.a2 * y;
-            out[ch] = y;
+            let x = if input[ch].is_finite() {
+                input[ch] as f64
+            } else {
+                0.0
+            };
+            let mut y = self.b0 * x
+                + self.b1 * self.x1[ch]
+                + self.b2 * self.x2[ch]
+                - self.a1 * self.y1[ch]
+                - self.a2 * self.y2[ch];
+            if !y.is_finite() || y.abs() > 32.0 {
+                // Self-healing guard: never let a transient poison filter state permanently
+                self.x1[ch] = 0.0;
+                self.x2[ch] = 0.0;
+                self.y1[ch] = 0.0;
+                self.y2[ch] = 0.0;
+                y = x;
+            } else {
+                if y.abs() < 1e-24 {
+                    y = 0.0;
+                }
+                self.x2[ch] = self.x1[ch];
+                self.x1[ch] = x;
+                self.y2[ch] = self.y1[ch];
+                self.y1[ch] = y;
+            }
+            out[ch] = y as f32;
         }
         out
     }
 
     /// Exact magnitude response |H(e^{j*w})| in dB at `freq_hz`.
     fn magnitude_db(&self, freq_hz: f32, sr: f32) -> f32 {
-        let w = 2.0 * PI * (freq_hz.clamp(10.0, sr * 0.49) / sr);
+        let w = 2.0 * std::f64::consts::PI * ((freq_hz as f64).clamp(10.0, sr as f64 * 0.49) / sr as f64);
         let (s1, c1) = w.sin_cos();
         let (s2, c2) = (2.0 * w).sin_cos();
 
@@ -290,8 +325,8 @@ impl Biquad {
         let den_im = -(self.t_a1 * s1 + self.t_a2 * s2);
 
         let num_sq = num_re * num_re + num_im * num_im;
-        let den_sq = (den_re * den_re + den_im * den_im).max(1e-12);
-        10.0 * (num_sq / den_sq).max(1e-12).log10()
+        let den_sq = (den_re * den_re + den_im * den_im).max(1e-18);
+        (10.0 * (num_sq / den_sq).max(1e-18).log10()) as f32
     }
 }
 
@@ -513,29 +548,88 @@ impl StereoEq3Band {
     }
 }
 
-/// Stereo-linked soft-knee compressor (preserves L/R stereo imaging).
+/// Compute static compressor gain reduction (dB >= 0) for a given detector level `in_db`,
+/// `threshold_db`, `ratio`, and `knee_db`. Shared by both real-time DSP and UI Transfer Curve.
+#[inline]
+pub fn compressor_gain_reduction_db(
+    in_db: f32,
+    threshold_db: f32,
+    ratio: f32,
+    knee_db: f32,
+) -> f32 {
+    let ratio = ratio.clamp(1.0, 20.0);
+    let knee = knee_db.clamp(0.0, 18.0);
+    let slope = 1.0 - 1.0 / ratio;
+    let over = in_db - threshold_db;
+    if knee <= 0.05 {
+        if over > 0.0 {
+            over * slope
+        } else {
+            0.0
+        }
+    } else if over <= -knee * 0.5 {
+        0.0
+    } else if over < knee * 0.5 {
+        let x = over + knee * 0.5;
+        slope * (x * x) / (2.0 * knee)
+    } else {
+        over * slope
+    }
+}
+
+/// Studio stereo-linked compressor with configurable Attack, Release, Soft Knee,
+/// Parallel Mix (NYC compression), optional 100 Hz Sidechain HPF, and live GR metering.
 pub struct StereoCompressor {
+    sr: f32,
     env_db: f32,
+    last_in_db: f32,
+    last_gr_db: f32,
+    last_atk_ms: f32,
+    last_rel_ms: f32,
     attack_alpha: f32,
     release_alpha: f32,
+    // 1-pole 100 Hz sidechain HPF state (prevents plosives/desk bumps from pumping vocal)
+    sc_hpf_alpha: f32,
+    sc_prev_x: [f32; 2],
+    sc_prev_y: [f32; 2],
+    // Smooth makeup & parallel mix
     makeup_gain_sm: f32,
-    makeup_alpha: f32,
+    mix_sm: f32,
+    smooth_alpha: f32,
     sm_init: bool,
 }
 
 impl StereoCompressor {
     pub fn new(sample_rate: f32) -> Self {
-        let sr = sample_rate.max(1.0);
+        let sr = sample_rate.max(8_000.0);
+        let rc = 1.0 / (2.0 * PI * 100.0);
+        let dt = 1.0 / sr;
+        let sc_hpf_alpha = rc / (rc + dt);
         Self {
+            sr,
             env_db: -100.0,
-            attack_alpha: 1.0 - (-1.0 / (0.008 * sr)).exp(),
-            release_alpha: 1.0 - (-1.0 / (0.100 * sr)).exp(),
+            last_in_db: -100.0,
+            last_gr_db: 0.0,
+            last_atk_ms: 8.0,
+            last_rel_ms: 100.0,
+            attack_alpha: crate::dsp::smooth_coeff(0.008, sr),
+            release_alpha: crate::dsp::smooth_coeff(0.100, sr),
+            sc_hpf_alpha,
+            sc_prev_x: [0.0; 2],
+            sc_prev_y: [0.0; 2],
             makeup_gain_sm: 1.0,
-            makeup_alpha: crate::dsp::smooth_coeff(0.010, sr),
+            mix_sm: 1.0,
+            smooth_alpha: crate::dsp::smooth_coeff(0.010, sr),
             sm_init: false,
         }
     }
 
+    #[inline]
+    pub fn meter_snapshot(&self) -> (f32, f32) {
+        (self.last_in_db, self.last_gr_db)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn process(
         &mut self,
@@ -544,12 +638,45 @@ impl StereoCompressor {
         threshold_db: f32,
         ratio: f32,
         makeup_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        knee_db: f32,
+        mix: f32,
+        sc_hpf: bool,
     ) -> [f32; 2] {
         if !enabled {
+            self.last_in_db = -100.0;
+            self.last_gr_db = 0.0;
             return stereo;
         }
 
-        let peak = stereo[0].abs().max(stereo[1].abs());
+        let atk_ms = attack_ms.clamp(0.5, 80.0);
+        let rel_ms = release_ms.clamp(20.0, 600.0);
+        if (atk_ms - self.last_atk_ms).abs() > 0.05 {
+            self.attack_alpha = crate::dsp::smooth_coeff(atk_ms * 0.001, self.sr);
+            self.last_atk_ms = atk_ms;
+        }
+        if (rel_ms - self.last_rel_ms).abs() > 0.2 {
+            self.release_alpha = crate::dsp::smooth_coeff(rel_ms * 0.001, self.sr);
+            self.last_rel_ms = rel_ms;
+        }
+
+        // Detector signal (optional 100 Hz HPF on sidechain path only)
+        let det = if sc_hpf {
+            let mut d = [0.0_f32; 2];
+            for ch in 0..2 {
+                let x = stereo[ch];
+                let y = self.sc_hpf_alpha * (self.sc_prev_y[ch] + x - self.sc_prev_x[ch]);
+                self.sc_prev_x[ch] = x;
+                self.sc_prev_y[ch] = if y.abs() < 1e-20 || !y.is_finite() { 0.0 } else { y };
+                d[ch] = self.sc_prev_y[ch];
+            }
+            d
+        } else {
+            stereo
+        };
+
+        let peak = det[0].abs().max(det[1].abs());
         let in_db = linear_to_db(peak);
         let a = if in_db > self.env_db {
             self.attack_alpha
@@ -557,28 +684,29 @@ impl StereoCompressor {
             self.release_alpha
         };
         self.env_db += (in_db - self.env_db) * a;
+        self.last_in_db = self.env_db;
 
-        let ratio = ratio.clamp(1.0, 20.0);
-        let knee = 4.0;
-        let over = self.env_db - threshold_db;
-        let reduction_db = if over <= -knee * 0.5 {
-            0.0
-        } else if over < knee * 0.5 {
-            let x = over + knee * 0.5;
-            (1.0 - 1.0 / ratio) * (x * x) / (2.0 * knee)
-        } else {
-            over * (1.0 - 1.0 / ratio)
-        };
+        let reduction_db = compressor_gain_reduction_db(self.env_db, threshold_db, ratio, knee_db);
+        self.last_gr_db = reduction_db;
 
-        let target_makeup = db_to_linear(makeup_db);
+        let target_makeup = db_to_linear(makeup_db.clamp(0.0, 24.0));
+        let target_mix = mix.clamp(0.0, 1.0);
         if !self.sm_init {
             self.makeup_gain_sm = target_makeup;
+            self.mix_sm = target_mix;
             self.sm_init = true;
         } else {
-            self.makeup_gain_sm += (target_makeup - self.makeup_gain_sm) * self.makeup_alpha;
+            self.makeup_gain_sm += (target_makeup - self.makeup_gain_sm) * self.smooth_alpha;
+            self.mix_sm += (target_mix - self.mix_sm) * self.smooth_alpha;
         }
-        let gain = self.makeup_gain_sm * db_to_linear(-reduction_db);
-        [stereo[0] * gain, stereo[1] * gain]
+
+        let wet_gain = self.makeup_gain_sm * db_to_linear(-reduction_db);
+        let m = self.mix_sm;
+        let dry_w = 1.0 - m;
+        [
+            stereo[0] * dry_w + stereo[0] * wet_gain * m,
+            stereo[1] * dry_w + stereo[1] * wet_gain * m,
+        ]
     }
 }
 
@@ -1205,8 +1333,129 @@ impl StereoEcho {
     }
 }
 
+/// Zero-allocation 2.5 ms Lookahead Brickwall Stereo Limiter.
+/// Catches sudden shouts / plosives cleanly without harsh `tanh` distortion while enforcing
+/// a strict configurable ceiling (e.g. -1.0 dBFS for broadcast / streaming).
+pub struct StereoLimiter {
+    sr: f32,
+    delay_buf: Vec<[f32; 2]>,
+    delay_len: usize,
+    write_idx: usize,
+    gain_env: f32,
+    attack_alpha: f32,
+    release_alpha: f32,
+    last_rel_ms: f32,
+    drive_sm: f32,
+    ceil_sm: f32,
+    param_alpha: f32,
+    sm_init: bool,
+    last_gr_db: f32,
+}
+
+impl StereoLimiter {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        // 2.5 ms lookahead buffer (imperceptible latency, catches transients before they arrive)
+        let delay_len = ((sr * 0.0025).round() as usize).clamp(16, 1024);
+        let attack_alpha = crate::dsp::smooth_coeff(0.0008, sr);
+        Self {
+            sr,
+            delay_buf: vec![[0.0; 2]; delay_len],
+            delay_len,
+            write_idx: 0,
+            gain_env: 1.0,
+            attack_alpha,
+            release_alpha: crate::dsp::smooth_coeff(0.080, sr),
+            last_rel_ms: 80.0,
+            drive_sm: 1.0,
+            ceil_sm: db_to_linear(-1.0),
+            param_alpha: crate::dsp::smooth_coeff(0.010, sr),
+            sm_init: false,
+            last_gr_db: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn last_gr_db(&self) -> f32 {
+        self.last_gr_db
+    }
+
+    #[inline]
+    pub fn process(
+        &mut self,
+        stereo: [f32; 2],
+        enabled: bool,
+        ceiling_db: f32,
+        drive_db: f32,
+        release_ms: f32,
+    ) -> [f32; 2] {
+        if !enabled {
+            self.last_gr_db = 0.0;
+            self.gain_env = 1.0;
+            return stereo;
+        }
+
+        let rel_ms = release_ms.clamp(20.0, 300.0);
+        if (rel_ms - self.last_rel_ms).abs() > 0.2 {
+            self.release_alpha = crate::dsp::smooth_coeff(rel_ms * 0.001, self.sr);
+            self.last_rel_ms = rel_ms;
+        }
+
+        let target_drive = db_to_linear(drive_db.clamp(0.0, 18.0));
+        let target_ceil = db_to_linear(ceiling_db.clamp(-12.0, -0.1));
+        if !self.sm_init {
+            self.drive_sm = target_drive;
+            self.ceil_sm = target_ceil;
+            self.sm_init = true;
+        } else {
+            self.drive_sm += (target_drive - self.drive_sm) * self.param_alpha;
+            self.ceil_sm += (target_ceil - self.ceil_sm) * self.param_alpha;
+        }
+
+        let driven = [stereo[0] * self.drive_sm, stereo[1] * self.drive_sm];
+        let delayed = self.delay_buf[self.write_idx];
+        self.delay_buf[self.write_idx] = driven;
+        self.write_idx += 1;
+        if self.write_idx >= self.delay_len {
+            self.write_idx = 0;
+        }
+
+        // Lookahead stereo-linked peak detection (monitors BOTH incoming & delayed sample)
+        let peak_ahead = driven[0].abs().max(driven[1].abs());
+        let peak_now = delayed[0].abs().max(delayed[1].abs());
+        let peak = peak_ahead.max(peak_now);
+        let ceil = self.ceil_sm.max(0.05);
+        let target_gain = if peak > ceil { ceil / peak } else { 1.0 };
+
+        let alpha = if target_gain < self.gain_env {
+            self.attack_alpha
+        } else {
+            self.release_alpha
+        };
+        self.gain_env += (target_gain - self.gain_env) * alpha;
+        // Strict safety guarantee: if delayed sample still exceeds ceiling, clamp gain immediately
+        let effective_gain = if peak_now * self.gain_env > ceil {
+            (ceil / peak_now).min(self.gain_env)
+        } else {
+            self.gain_env
+        };
+
+        self.last_gr_db = if effective_gain < 0.999 {
+            (-20.0 * effective_gain.max(1e-4).log10()).clamp(0.0, 36.0)
+        } else {
+            0.0
+        };
+
+        [
+            (delayed[0] * effective_gain).clamp(-ceil, ceil),
+            (delayed[1] * effective_gain).clamp(-ceil, ceil),
+        ]
+    }
+}
+
 /// Complete 2-channel output FX chain:
-/// Spectral Denoiser -> Gate -> De-Hiss -> 3-Band EQ -> De-Esser -> Auto-Tune -> Linked Compressor -> Warmth & Air -> Stereo Echo -> Stereo Reverb.
+/// Spectral Denoiser -> Gate -> De-Hiss -> 5-Band EQ -> De-Esser -> Auto-Tune -> Voice Changer
+/// -> Linked Compressor -> Warmth & Air -> Stereo Echo -> Stereo Reverb -> Lookahead Limiter.
 pub struct OutputFxChain {
     denoiser: StereoSpectralDenoiser,
     gate: StereoNoiseGate,
@@ -1219,6 +1468,7 @@ pub struct OutputFxChain {
     exciter: StereoExciter,
     echo: StereoEcho,
     reverb: StereoReverb,
+    limiter: StereoLimiter,
 }
 
 impl OutputFxChain {
@@ -1235,6 +1485,7 @@ impl OutputFxChain {
             exciter: StereoExciter::new(sample_rate),
             echo: StereoEcho::new(sample_rate),
             reverb: StereoReverb::new(sample_rate),
+            limiter: StereoLimiter::new(sample_rate),
         }
     }
 
@@ -1246,6 +1497,16 @@ impl OutputFxChain {
     #[inline]
     pub fn autotune_note_packed(&self) -> u16 {
         self.autotune.note_telemetry_packed()
+    }
+
+    #[inline]
+    pub fn comp_meter(&self) -> (f32, f32) {
+        self.comp.meter_snapshot()
+    }
+
+    #[inline]
+    pub fn limiter_gr_db(&self) -> f32 {
+        self.limiter.last_gr_db()
     }
 
     #[inline]
@@ -1329,6 +1590,11 @@ impl OutputFxChain {
             params.comp_threshold_db,
             params.comp_ratio,
             params.comp_makeup_db,
+            params.comp_attack_ms,
+            params.comp_release_ms,
+            params.comp_knee_db,
+            params.comp_mix,
+            params.comp_sc_hpf,
         );
         let s = self.exciter.process(
             s,
@@ -1337,7 +1603,14 @@ impl OutputFxChain {
             params.exciter_air,
         );
         let s = self.echo.process(s, params);
-        self.reverb.process(s, params)
+        let s = self.reverb.process(s, params);
+        self.limiter.process(
+            s,
+            params.limiter_enabled,
+            params.limiter_ceiling_db,
+            params.limiter_drive_db,
+            params.limiter_release_ms,
+        )
     }
 }
 
@@ -1361,6 +1634,41 @@ mod tests {
             loud_out = gate.process([0.25, 0.25], true, -40.0);
         }
         assert!(loud_out[0] > 0.20, "expected open gate, got {loud_out:?}");
+    }
+
+    #[test]
+    fn eq_stays_finite_and_alive_during_aggressive_96khz_sweeps() {
+        let sr = 96_000.0;
+        let mut eq = StereoEq3Band::new(sr);
+        let mut energy = 0.0_f32;
+        for i in 0..16_000 {
+            let t = i as f32 / sr;
+            let s = (2.0 * PI * 600.0 * t).sin() * 0.4;
+            let lc = 20.0 + ((i / 128) % 20) as f32 * 18.0;
+            let hc = 20_000.0 - ((i / 128) % 15) as f32 * 900.0;
+            let g_mid = if (i / 256) % 2 == 0 { 12.0 } else { -12.0 };
+            let f_mid = 300.0 + ((i / 64) % 25) as f32 * 200.0;
+            let out = eq.process(
+                [s, -s],
+                true,
+                lc,
+                hc,
+                [120.0, f_mid, 6000.0],
+                [1.8, 5.5, 1.8],
+                [g_mid * 0.5, g_mid, -g_mid * 0.5],
+            );
+            assert!(
+                out[0].is_finite() && out[1].is_finite(),
+                "NaN/Inf at sample {i}: {out:?}"
+            );
+            if i >= 12_000 {
+                energy += out[0] * out[0];
+            }
+        }
+        assert!(
+            energy > 1.0,
+            "EQ output died after rapid 96 kHz sweep! energy={energy}"
+        );
     }
 
     #[test]
@@ -1398,11 +1706,29 @@ mod tests {
         let mut comp = StereoCompressor::new(48_000.0);
         let mut last = [0.0, 0.0];
         for _ in 0..3000 {
-            last = comp.process([0.8, 0.2], true, -18.0, 4.0, 0.0);
+            last = comp.process([0.8, 0.2], true, -18.0, 4.0, 0.0, 8.0, 100.0, 4.0, 1.0, false);
         }
         // Compressed, yet exact 4:1 L/R ratio preserved!
         assert!(last[0] < 0.75);
         assert!((last[0] / last[1] - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stereo_limiter_enforces_brickwall_ceiling_cleanly() {
+        let mut lim = StereoLimiter::new(48_000.0);
+        let ceil = db_to_linear(-1.0);
+        let mut max_out = 0.0_f32;
+        for i in 0..4000 {
+            let s = (2.0 * PI * 440.0 * i as f32 / 48_000.0).sin() * 1.5;
+            let out = lim.process([s, -s], true, -1.0, 6.0, 60.0);
+            assert!(out[0].is_finite() && out[1].is_finite());
+            max_out = max_out.max(out[0].abs()).max(out[1].abs());
+        }
+        assert!(
+            max_out <= ceil + 1e-4,
+            "limiter exceeded ceiling {ceil}, got {max_out}"
+        );
+        assert!(lim.last_gr_db() > 3.0, "expected active gain reduction");
     }
 
     #[test]

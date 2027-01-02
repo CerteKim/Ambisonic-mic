@@ -145,6 +145,7 @@ pub struct DspParams {
     pub deck_vocal_remove: f32,
     pub deck_pitch_mode: DeckPitchMode,
     pub deck_route_to_monitor: bool,
+    pub deck_route_to_main: bool,
 
     // Mono -> Binaural Virtual Stereo Spatializer (configurable ears & source on 2D stage)
     pub mono_spatial_enabled: bool,
@@ -198,6 +199,11 @@ pub struct DspParams {
     pub comp_threshold_db: f32,
     pub comp_ratio: f32,
     pub comp_makeup_db: f32,
+    pub comp_attack_ms: f32,
+    pub comp_release_ms: f32,
+    pub comp_knee_db: f32,
+    pub comp_mix: f32,
+    pub comp_sc_hpf: bool,
     pub exciter_enabled: bool,
     pub exciter_warmth: f32,
     pub exciter_air: f32,
@@ -216,6 +222,10 @@ pub struct DspParams {
     pub reverb_low_cut_hz: f32,
     pub reverb_high_cut_hz: f32,
     pub reverb_stereo_sep: f32,
+    pub limiter_enabled: bool,
+    pub limiter_ceiling_db: f32,
+    pub limiter_drive_db: f32,
+    pub limiter_release_ms: f32,
 }
 
 impl Default for DspParams {
@@ -264,6 +274,7 @@ impl Default for DspParams {
             deck_vocal_remove: 0.0,
             deck_pitch_mode: DeckPitchMode::ResampleMul,
             deck_route_to_monitor: true,
+            deck_route_to_main: true,
             mono_spatial_enabled: false,
             mono_src_x: 0.75,
             mono_src_y: 0.0,
@@ -313,6 +324,11 @@ impl Default for DspParams {
             comp_threshold_db: -18.0,
             comp_ratio: 3.0,
             comp_makeup_db: 0.0,
+            comp_attack_ms: 8.0,
+            comp_release_ms: 100.0,
+            comp_knee_db: 6.0,
+            comp_mix: 1.0,
+            comp_sc_hpf: true,
             exciter_enabled: false,
             exciter_warmth: 0.30,
             exciter_air: 0.35,
@@ -331,6 +347,10 @@ impl Default for DspParams {
             reverb_low_cut_hz: 180.0,
             reverb_high_cut_hz: 8000.0,
             reverb_stereo_sep: 1.2,
+            limiter_enabled: false,
+            limiter_ceiling_db: -1.0,
+            limiter_drive_db: 0.0,
+            limiter_release_ms: 80.0,
         }
     }
 }
@@ -380,6 +400,7 @@ pub struct AtomicDspParams {
     deck_vocal_remove: AtomicU32,
     deck_pitch_mode: AtomicU8,
     deck_route_to_monitor: AtomicBool,
+    deck_route_to_main: AtomicBool,
     mono_spatial_enabled: AtomicBool,
     mono_src_x: AtomicU32,
     mono_src_y: AtomicU32,
@@ -429,6 +450,11 @@ pub struct AtomicDspParams {
     comp_threshold_db: AtomicU32,
     comp_ratio: AtomicU32,
     comp_makeup_db: AtomicU32,
+    comp_attack_ms: AtomicU32,
+    comp_release_ms: AtomicU32,
+    comp_knee_db: AtomicU32,
+    comp_mix: AtomicU32,
+    comp_sc_hpf: AtomicBool,
     exciter_enabled: AtomicBool,
     exciter_warmth: AtomicU32,
     exciter_air: AtomicU32,
@@ -447,6 +473,10 @@ pub struct AtomicDspParams {
     reverb_low_cut_hz: AtomicU32,
     reverb_high_cut_hz: AtomicU32,
     reverb_stereo_sep: AtomicU32,
+    limiter_enabled: AtomicBool,
+    limiter_ceiling_db: AtomicU32,
+    limiter_drive_db: AtomicU32,
+    limiter_release_ms: AtomicU32,
 }
 
 impl AtomicDspParams {
@@ -503,6 +533,7 @@ impl AtomicDspParams {
             deck_vocal_remove: AtomicU32::new(params.deck_vocal_remove.to_bits()),
             deck_pitch_mode: AtomicU8::new(params.deck_pitch_mode as u8),
             deck_route_to_monitor: AtomicBool::new(params.deck_route_to_monitor),
+            deck_route_to_main: AtomicBool::new(params.deck_route_to_main),
             mono_spatial_enabled: AtomicBool::new(params.mono_spatial_enabled),
             mono_src_x: AtomicU32::new(params.mono_src_x.to_bits()),
             mono_src_y: AtomicU32::new(params.mono_src_y.to_bits()),
@@ -552,6 +583,11 @@ impl AtomicDspParams {
             comp_threshold_db: AtomicU32::new(params.comp_threshold_db.to_bits()),
             comp_ratio: AtomicU32::new(params.comp_ratio.to_bits()),
             comp_makeup_db: AtomicU32::new(params.comp_makeup_db.to_bits()),
+            comp_attack_ms: AtomicU32::new(params.comp_attack_ms.to_bits()),
+            comp_release_ms: AtomicU32::new(params.comp_release_ms.to_bits()),
+            comp_knee_db: AtomicU32::new(params.comp_knee_db.to_bits()),
+            comp_mix: AtomicU32::new(params.comp_mix.to_bits()),
+            comp_sc_hpf: AtomicBool::new(params.comp_sc_hpf),
             exciter_enabled: AtomicBool::new(params.exciter_enabled),
             exciter_warmth: AtomicU32::new(params.exciter_warmth.to_bits()),
             exciter_air: AtomicU32::new(params.exciter_air.to_bits()),
@@ -570,6 +606,10 @@ impl AtomicDspParams {
             reverb_low_cut_hz: AtomicU32::new(params.reverb_low_cut_hz.to_bits()),
             reverb_high_cut_hz: AtomicU32::new(params.reverb_high_cut_hz.to_bits()),
             reverb_stereo_sep: AtomicU32::new(params.reverb_stereo_sep.to_bits()),
+            limiter_enabled: AtomicBool::new(params.limiter_enabled),
+            limiter_ceiling_db: AtomicU32::new(params.limiter_ceiling_db.to_bits()),
+            limiter_drive_db: AtomicU32::new(params.limiter_drive_db.to_bits()),
+            limiter_release_ms: AtomicU32::new(params.limiter_release_ms.to_bits()),
         }
     }
 
@@ -652,6 +692,8 @@ impl AtomicDspParams {
             .store(p.deck_pitch_mode as u8, Ordering::Relaxed);
         self.deck_route_to_monitor
             .store(p.deck_route_to_monitor, Ordering::Relaxed);
+        self.deck_route_to_main
+            .store(p.deck_route_to_main, Ordering::Relaxed);
         self.mono_spatial_enabled
             .store(p.mono_spatial_enabled, Ordering::Relaxed);
         self.mono_src_x
@@ -738,6 +780,16 @@ impl AtomicDspParams {
         self.comp_ratio.store(p.comp_ratio.to_bits(), Ordering::Relaxed);
         self.comp_makeup_db
             .store(p.comp_makeup_db.to_bits(), Ordering::Relaxed);
+        self.comp_attack_ms
+            .store(p.comp_attack_ms.to_bits(), Ordering::Relaxed);
+        self.comp_release_ms
+            .store(p.comp_release_ms.to_bits(), Ordering::Relaxed);
+        self.comp_knee_db
+            .store(p.comp_knee_db.to_bits(), Ordering::Relaxed);
+        self.comp_mix
+            .store(p.comp_mix.to_bits(), Ordering::Relaxed);
+        self.comp_sc_hpf
+            .store(p.comp_sc_hpf, Ordering::Relaxed);
         self.exciter_enabled
             .store(p.exciter_enabled, Ordering::Relaxed);
         self.exciter_warmth
@@ -770,6 +822,14 @@ impl AtomicDspParams {
             .store(p.reverb_high_cut_hz.to_bits(), Ordering::Relaxed);
         self.reverb_stereo_sep
             .store(p.reverb_stereo_sep.to_bits(), Ordering::Relaxed);
+        self.limiter_enabled
+            .store(p.limiter_enabled, Ordering::Relaxed);
+        self.limiter_ceiling_db
+            .store(p.limiter_ceiling_db.to_bits(), Ordering::Relaxed);
+        self.limiter_drive_db
+            .store(p.limiter_drive_db.to_bits(), Ordering::Relaxed);
+        self.limiter_release_ms
+            .store(p.limiter_release_ms.to_bits(), Ordering::Relaxed);
     }
 
     /// Snapshot parameters inside the real-time audio callback (wait-free, zero allocations).
@@ -827,6 +887,7 @@ impl AtomicDspParams {
             deck_vocal_remove: f32::from_bits(self.deck_vocal_remove.load(Ordering::Relaxed)),
             deck_pitch_mode: DeckPitchMode::from_u8(self.deck_pitch_mode.load(Ordering::Relaxed)),
             deck_route_to_monitor: self.deck_route_to_monitor.load(Ordering::Relaxed),
+            deck_route_to_main: self.deck_route_to_main.load(Ordering::Relaxed),
             mono_spatial_enabled: self.mono_spatial_enabled.load(Ordering::Relaxed),
             mono_src_x: f32::from_bits(self.mono_src_x.load(Ordering::Relaxed)),
             mono_src_y: f32::from_bits(self.mono_src_y.load(Ordering::Relaxed)),
@@ -876,6 +937,11 @@ impl AtomicDspParams {
             comp_threshold_db: f32::from_bits(self.comp_threshold_db.load(Ordering::Relaxed)),
             comp_ratio: f32::from_bits(self.comp_ratio.load(Ordering::Relaxed)),
             comp_makeup_db: f32::from_bits(self.comp_makeup_db.load(Ordering::Relaxed)),
+            comp_attack_ms: f32::from_bits(self.comp_attack_ms.load(Ordering::Relaxed)),
+            comp_release_ms: f32::from_bits(self.comp_release_ms.load(Ordering::Relaxed)),
+            comp_knee_db: f32::from_bits(self.comp_knee_db.load(Ordering::Relaxed)),
+            comp_mix: f32::from_bits(self.comp_mix.load(Ordering::Relaxed)),
+            comp_sc_hpf: self.comp_sc_hpf.load(Ordering::Relaxed),
             exciter_enabled: self.exciter_enabled.load(Ordering::Relaxed),
             exciter_warmth: f32::from_bits(self.exciter_warmth.load(Ordering::Relaxed)),
             exciter_air: f32::from_bits(self.exciter_air.load(Ordering::Relaxed)),
@@ -894,6 +960,10 @@ impl AtomicDspParams {
             reverb_low_cut_hz: f32::from_bits(self.reverb_low_cut_hz.load(Ordering::Relaxed)),
             reverb_high_cut_hz: f32::from_bits(self.reverb_high_cut_hz.load(Ordering::Relaxed)),
             reverb_stereo_sep: f32::from_bits(self.reverb_stereo_sep.load(Ordering::Relaxed)),
+            limiter_enabled: self.limiter_enabled.load(Ordering::Relaxed),
+            limiter_ceiling_db: f32::from_bits(self.limiter_ceiling_db.load(Ordering::Relaxed)),
+            limiter_drive_db: f32::from_bits(self.limiter_drive_db.load(Ordering::Relaxed)),
+            limiter_release_ms: f32::from_bits(self.limiter_release_ms.load(Ordering::Relaxed)),
         }
     }
 }
@@ -915,6 +985,11 @@ pub struct Telemetry {
     pub denoise_status: u8,
     /// Packed live Auto-Tune MIDI note: `(detected << 8) | target` (0 = unvoiced).
     pub autotune_note_packed: u16,
+    /// Live compressor detector input level (dBFS) and gain reduction (dB >= 0).
+    pub comp_in_db: f32,
+    pub comp_gr_db: f32,
+    /// Live brickwall limiter gain reduction (dB >= 0).
+    pub limiter_gr_db: f32,
 }
 
 /// Lock-free atomic telemetry written by audio callbacks and read by UI.
@@ -930,6 +1005,9 @@ pub struct AtomicTelemetry {
     overruns: AtomicU64,
     denoise_status: AtomicU8,
     autotune_note_packed: AtomicU16,
+    comp_in_db: AtomicU32,
+    comp_gr_db: AtomicU32,
+    limiter_gr_db: AtomicU32,
     spectrum_u8: [AtomicU8; SPECTRUM_BANDS],
     mic_spectrum_u8: [AtomicU8; SPECTRUM_BANDS],
     input_callbacks: AtomicU64,
@@ -963,6 +1041,9 @@ impl AtomicTelemetry {
             overruns: AtomicU64::new(0),
             denoise_status: AtomicU8::new(0),
             autotune_note_packed: AtomicU16::new(0),
+            comp_in_db: AtomicU32::new((-100.0_f32).to_bits()),
+            comp_gr_db: AtomicU32::new(0.0_f32.to_bits()),
+            limiter_gr_db: AtomicU32::new(0.0_f32.to_bits()),
             spectrum_u8: std::array::from_fn(|_| AtomicU8::new(0)),
             mic_spectrum_u8: std::array::from_fn(|_| AtomicU8::new(0)),
             input_callbacks: AtomicU64::new(0),
@@ -984,6 +1065,9 @@ impl AtomicTelemetry {
         self.overruns.store(0, Ordering::Relaxed);
         self.denoise_status.store(0, Ordering::Relaxed);
         self.autotune_note_packed.store(0, Ordering::Relaxed);
+        self.comp_in_db.store((-100.0_f32).to_bits(), Ordering::Relaxed);
+        self.comp_gr_db.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.limiter_gr_db.store(0.0_f32.to_bits(), Ordering::Relaxed);
         for b in &self.spectrum_u8 {
             b.store(0, Ordering::Relaxed);
         }
@@ -1065,6 +1149,17 @@ impl AtomicTelemetry {
     }
 
     #[inline]
+    pub fn set_comp_meter(&self, in_db: f32, gr_db: f32) {
+        self.comp_in_db.store(in_db.to_bits(), Ordering::Relaxed);
+        self.comp_gr_db.store(gr_db.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_limiter_gr(&self, gr_db: f32) {
+        self.limiter_gr_db.store(gr_db.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn publish_spectrum(&self, bands: &[u8; SPECTRUM_BANDS]) {
         for (slot, &val) in self.spectrum_u8.iter().zip(bands.iter()) {
             slot.store(val, Ordering::Relaxed);
@@ -1117,6 +1212,9 @@ impl AtomicTelemetry {
             overruns: self.overruns.load(Ordering::Relaxed),
             denoise_status: self.denoise_status.load(Ordering::Relaxed),
             autotune_note_packed: self.autotune_note_packed.load(Ordering::Relaxed),
+            comp_in_db: f32::from_bits(self.comp_in_db.load(Ordering::Relaxed)),
+            comp_gr_db: f32::from_bits(self.comp_gr_db.load(Ordering::Relaxed)),
+            limiter_gr_db: f32::from_bits(self.limiter_gr_db.load(Ordering::Relaxed)),
         }
     }
 }

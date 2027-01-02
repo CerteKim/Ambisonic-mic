@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::audio::deck::{DeckPitchMode, DeckPlayMode};
-use crate::audio::AudioBackend;
+use crate::audio::{AudioBackend, AudioBufferMode};
 use crate::dsp::autotune::AutoTuneScale;
 use crate::dsp::ducking::DuckingMode;
 use crate::i18n::Language;
@@ -52,6 +52,7 @@ pub struct AppConfig {
     pub language: Language,
     pub theme: AppTheme,
     pub backend: AudioBackend,
+    pub buffer_mode: AudioBufferMode,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     /// `Some("")` means explicitly disabled ("None"), `None` means auto-pick default.
@@ -67,6 +68,7 @@ pub struct AppConfig {
     pub wf_edge_fade_width: f32,
     pub osc_enabled: bool,
     pub osc_port: u16,
+    pub osc_mappings: Vec<crate::osc::OscMapping>,
     pub deck_play_mode: DeckPlayMode,
     pub deck_brake_sec: f32,
     pub deck_last_folder: Option<String>,
@@ -75,7 +77,7 @@ pub struct AppConfig {
     pub window_height: f32,
     pub window_maximized: bool,
     pub core_collapsed: [bool; 5],
-    pub fx_collapsed: [bool; 11],
+    pub fx_collapsed: [bool; 12],
     pub camera: OrbitCamera,
 }
 
@@ -85,6 +87,7 @@ impl Default for AppConfig {
             language: Language::default(),
             theme: AppTheme::default(),
             backend: AudioBackend::default(),
+            buffer_mode: AudioBufferMode::default(),
             input_device: None,
             output_device: None,
             monitor_device: None,
@@ -98,6 +101,7 @@ impl Default for AppConfig {
             wf_edge_fade_width: 0.18,
             osc_enabled: false,
             osc_port: crate::osc::DEFAULT_OSC_PORT,
+            osc_mappings: Vec::new(),
             deck_play_mode: DeckPlayMode::default(),
             deck_brake_sec: 1.15,
             deck_last_folder: None,
@@ -106,7 +110,7 @@ impl Default for AppConfig {
             window_height: 760.0,
             window_maximized: false,
             core_collapsed: [false; 5],
-            fx_collapsed: [false; 11],
+            fx_collapsed: [false; 12],
             camera: OrbitCamera::default(),
         }
     }
@@ -155,6 +159,7 @@ impl AppConfig {
         out.push_str(&format!("language={}\n", self.language.code()));
         out.push_str(&format!("theme={}\n", self.theme.code()));
         out.push_str(&format!("backend={}\n", self.backend.code()));
+        out.push_str(&format!("buffer_mode={}\n", self.buffer_mode.code()));
         if let Some(name) = &self.input_device {
             out.push_str(&format!("input_device={name}\n"));
         }
@@ -214,6 +219,9 @@ impl AppConfig {
         out.push_str(&format!("wf_edge_fade={}\n", self.wf_edge_fade));
         out.push_str(&format!("wf_edge_fade_width={}\n", self.wf_edge_fade_width));
         out.push_str(&format!("osc_port={}\n", self.osc_port));
+        for m in &self.osc_mappings {
+            out.push_str(&format!("osc_map={}\n", m.serialize_line()));
+        }
         out.push_str(&format!("deck_pitch_semi={}\n", p.deck_pitch_semi));
         out.push_str(&format!("deck_vocal_remove={}\n", p.deck_vocal_remove));
         out.push_str(&format!("deck_pitch_mode={}\n", p.deck_pitch_mode as u8));
@@ -221,6 +229,7 @@ impl AppConfig {
             "deck_route_to_monitor={}\n",
             p.deck_route_to_monitor
         ));
+        out.push_str(&format!("deck_route_to_main={}\n", p.deck_route_to_main));
         out.push_str(&format!("mono_spatial_enabled={}\n", p.mono_spatial_enabled));
         out.push_str(&format!("mono_src_x={}\n", p.mono_src_x));
         out.push_str(&format!("mono_src_y={}\n", p.mono_src_y));
@@ -270,6 +279,11 @@ impl AppConfig {
         out.push_str(&format!("comp_threshold_db={}\n", p.comp_threshold_db));
         out.push_str(&format!("comp_ratio={}\n", p.comp_ratio));
         out.push_str(&format!("comp_makeup_db={}\n", p.comp_makeup_db));
+        out.push_str(&format!("comp_attack_ms={}\n", p.comp_attack_ms));
+        out.push_str(&format!("comp_release_ms={}\n", p.comp_release_ms));
+        out.push_str(&format!("comp_knee_db={}\n", p.comp_knee_db));
+        out.push_str(&format!("comp_mix={}\n", p.comp_mix));
+        out.push_str(&format!("comp_sc_hpf={}\n", p.comp_sc_hpf));
         out.push_str(&format!("exciter_enabled={}\n", p.exciter_enabled));
         out.push_str(&format!("exciter_warmth={}\n", p.exciter_warmth));
         out.push_str(&format!("exciter_air={}\n", p.exciter_air));
@@ -288,6 +302,10 @@ impl AppConfig {
         out.push_str(&format!("reverb_low_cut_hz={}\n", p.reverb_low_cut_hz));
         out.push_str(&format!("reverb_high_cut_hz={}\n", p.reverb_high_cut_hz));
         out.push_str(&format!("reverb_stereo_sep={}\n", p.reverb_stereo_sep));
+        out.push_str(&format!("limiter_enabled={}\n", p.limiter_enabled));
+        out.push_str(&format!("limiter_ceiling_db={}\n", p.limiter_ceiling_db));
+        out.push_str(&format!("limiter_drive_db={}\n", p.limiter_drive_db));
+        out.push_str(&format!("limiter_release_ms={}\n", p.limiter_release_ms));
 
         out.push_str(&format!("show_3d={}\n", self.show_3d));
         out.push_str(&format!("show_spectrum={}\n", self.show_spectrum));
@@ -339,6 +357,7 @@ impl AppConfig {
                 "language" => cfg.language = Language::from_code(val),
                 "theme" => cfg.theme = AppTheme::from_code(val),
                 "backend" => cfg.backend = AudioBackend::from_code(val),
+                "buffer_mode" => cfg.buffer_mode = AudioBufferMode::from_code(val),
                 "input_device" => cfg.input_device = Some(val.to_string()),
                 "output_device" => cfg.output_device = Some(val.to_string()),
                 "monitor_device" => cfg.monitor_device = Some(val.to_string()),
@@ -581,6 +600,11 @@ impl AppConfig {
                         }
                     }
                 }
+                "osc_map" => {
+                    if let Some(m) = crate::osc::OscMapping::parse_line(val) {
+                        cfg.osc_mappings.push(m);
+                    }
+                }
                 "deck_pitch_semi" => {
                     if let Ok(v) = val.parse::<f32>() {
                         cfg.params.deck_pitch_semi = v.clamp(-12.0, 12.0);
@@ -599,6 +623,11 @@ impl AppConfig {
                 "deck_route_to_monitor" => {
                     if let Ok(v) = val.parse::<bool>() {
                         cfg.params.deck_route_to_monitor = v;
+                    }
+                }
+                "deck_route_to_main" => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.params.deck_route_to_main = v;
                     }
                 }
                 "mono_spatial_enabled" => {
@@ -852,7 +881,32 @@ impl AppConfig {
                 }
                 "comp_makeup_db" => {
                     if let Ok(v) = val.parse::<f32>() {
-                        cfg.params.comp_makeup_db = v.clamp(0.0, 18.0);
+                        cfg.params.comp_makeup_db = v.clamp(0.0, 24.0);
+                    }
+                }
+                "comp_attack_ms" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.comp_attack_ms = v.clamp(0.5, 80.0);
+                    }
+                }
+                "comp_release_ms" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.comp_release_ms = v.clamp(20.0, 600.0);
+                    }
+                }
+                "comp_knee_db" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.comp_knee_db = v.clamp(0.0, 18.0);
+                    }
+                }
+                "comp_mix" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.comp_mix = v.clamp(0.0, 1.0);
+                    }
+                }
+                "comp_sc_hpf" => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.params.comp_sc_hpf = v;
                     }
                 }
                 "exciter_enabled" => {
@@ -943,6 +997,26 @@ impl AppConfig {
                 "reverb_stereo_sep" => {
                     if let Ok(v) = val.parse::<f32>() {
                         cfg.params.reverb_stereo_sep = v.clamp(0.0, 2.0);
+                    }
+                }
+                "limiter_enabled" => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.params.limiter_enabled = v;
+                    }
+                }
+                "limiter_ceiling_db" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.limiter_ceiling_db = v.clamp(-12.0, -0.1);
+                    }
+                }
+                "limiter_drive_db" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.limiter_drive_db = v.clamp(0.0, 18.0);
+                    }
+                }
+                "limiter_release_ms" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.params.limiter_release_ms = v.clamp(20.0, 300.0);
                     }
                 }
                 "show_3d" => {
